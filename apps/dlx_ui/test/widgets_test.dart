@@ -60,6 +60,8 @@ DownloadInfo info(
   String filename = 'a.iso',
   String? error,
   Map<String, String> streams = const {},
+  bool isHls = false,
+  int? segmentsTotal,
 }) => DownloadInfo(
   id: filename,
   url: 'https://example.com/$filename',
@@ -75,9 +77,9 @@ DownloadInfo info(
   error: error,
   description: null,
   metadata: const {},
-  isHls: false,
+  isHls: isHls,
   segmentsDone: null,
-  segmentsTotal: null,
+  segmentsTotal: segmentsTotal,
   streams: streams,
   acceptsRanges: true,
   contentType: null,
@@ -101,6 +103,14 @@ DownloadInfo info(
 void main() {
   late FakeApi api;
   setUp(() => api = FakeApi());
+
+  test('a stream shows segments only while they are known', () {
+    String text(Phase phase, int? segments) =>
+        amountText(info(phase, isHls: true, segmentsTotal: segments));
+    expect(text(Phase.downloading, 8), '0 of 8 segments · 512 B');
+    expect(text(Phase.paused, null), '512 B');
+    expect(text(Phase.completed, null), '2.0 KB');
+  });
 
   Future<void> show(WidgetTester tester, Widget child, {Size? size}) async {
     tester.view.physicalSize = size ?? const Size(480, 560);

@@ -166,7 +166,11 @@ String amountText(DownloadInfo info) {
   if (info.streams.isNotEmpty) return '${info.streams.length} qualities';
   final done = formatBytes(info.downloadedBytes);
   if (info.isHls) {
-    return '${info.segmentsDone ?? 0} of ${info.segmentsTotal ?? '?'} segments · $done';
+    // Unknown before the playlist is read and after a restart of the app.
+    final segments = info.segmentsTotal;
+    return segments == null || info.phase == Phase.completed
+        ? done
+        : '${info.segmentsDone ?? 0} of $segments segments · $done';
   }
   final total = info.totalBytes;
   if (total == null) return done;
