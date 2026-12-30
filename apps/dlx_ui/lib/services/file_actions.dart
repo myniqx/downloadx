@@ -1,0 +1,41 @@
+import 'dart:io';
+
+import 'downloads_api.dart';
+
+/// Whether the system can open files and folders for us.
+final bool canOpenFiles =
+    Platform.isLinux || Platform.isWindows || Platform.isMacOS;
+
+Future<void> openPath(String path) async {
+  if (!await File(path).exists()) {
+    throw const RequestError('The file is no longer there');
+  }
+  await _run(switch (Platform.operatingSystem) {
+    // Not `start`: cmd would interpret special characters in the name.
+    'windows' => ('explorer.exe', [path]),
+    'macos' => ('open', [path]),
+    _ => ('xdg-open', [path]),
+  });
+}
+
+/// Opens the folder, with the file selected where the system can do that.
+Future<void> revealPath(String path) async {
+  final folder = File(path).parent;
+  if (!await folder.exists()) {
+    throw const RequestError('The folder is no longer there');
+  }
+  await _run(switch (Platform.operatingSystem) {
+    'windows' => ('explorer.exe', ['/select,', path]),
+    'macos' => ('open', ['-R', path]),
+    _ => ('xdg-open', [folder.path]),
+  });
+}
+
+Future<void> _run((String, List<String>) command) async {
+  final (program, args) = command;
+  try {
+    await Process.start(program, args, mode: ProcessStartMode.detached);
+  } on ProcessException {
+    throw RequestError('Could not start $program');
+  }
+}

@@ -1,0 +1,91 @@
+import 'dart:io';
+
+import 'package:flutter/widgets.dart' show Size;
+import 'package:tray_manager/tray_manager.dart';
+import 'package:window_manager/window_manager.dart';
+
+final bool isDesktop = Platform.isLinux || Platform.isWindows;
+
+/// This process's window. Only used on desktop systems.
+class DesktopWindow {
+  DesktopWindow({required String title, required Size size, required Size minimum})
+      : _window = WindowManager.instance.getCurrent() {
+    _window
+      ?..title = title
+      ..setSize(size.toNative(), false)
+      ..minimumSize = minimum.toNative()
+      ..center();
+  }
+
+  final Window? _window;
+
+  set title(String value) => _window?.title = value;
+
+  void show() {
+    if (_window?.isMinimized ?? false) _window?.restore();
+    _window
+      ?..show()
+      ..focus();
+  }
+
+  void hide() => _window?.hide();
+
+  /// [onClose] runs instead of closing the window.
+  void interceptClose(void Function() onClose) {
+    _window?.addListener((event) {
+      if (event is! WindowCloseRequestedEvent) return;
+      event.request.cancel();
+      onClose();
+    });
+  }
+}
+
+/// The icon in the system tray, where the system has one.
+class AppTray {
+  TrayIcon? _icon;
+  // Native objects live as long as their Dart side.
+  final List<Object> _keep = [];
+
+  void create({
+    required void Function() onShow,
+    required void Function() onAdd,
+    required void Function() onPauseAll,
+    required void Function() onResumeAll,
+    required void Function() onQuit,
+  }) {
+    if (!TrayManager.instance.isSupported()) return;
+    final icon = _icon = TrayIcon.create();
+    final menu = Menu.create();
+    if (icon == null || menu == null) return;
+    void entry(String label, void Function() run) {
+      final item = MenuItem.createWithLabelAndType(label, MenuItemType.normal);
+      if (item == null) return;
+      item.addListener((event) {
+        if (event is MenuItemClickedEvent) run();
+      });
+      menu.addItem(item);
+      _keep.add(item);
+    }
+
+    entry('Show dlx', onShow);
+    entry('New download', onAdd);
+    menu.addSeparator();
+    entry('Resume all', onResumeAll);
+    entry('Pause all', onPauseAll);
+    menu.addSeparator();
+    entry('Quit', onQuit);
+    _keep.add(menu);
+
+    icon
+      ..icon = ImageAsset.fromAsset('assets/tray.png')
+      ..setTooltip('dlx')
+      ..setContextMenu(menu)
+      ..setContextMenuTrigger(ContextMenuTrigger.rightClicked)
+      ..addListener((event) {
+        if (event is TrayIconClickedEvent) onShow();
+      })
+      ..setVisible(true);
+  }
+
+  void remove() => _icon?.setVisible(false);
+}

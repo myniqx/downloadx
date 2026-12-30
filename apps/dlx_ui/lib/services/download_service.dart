@@ -3,364 +3,414 @@ import 'dart:io';
 
 import 'package:downloadx/downloadx.dart';
 import 'package:flutter/foundation.dart';
-import 'package:path_provider/path_provider.dart';
 
-import '../dev/demo_io.dart';
-import '../models/download_vm.dart';
-import 'settings_store.dart';
+import '../models/download_info.dart';
+import '../models/download_item.dart';
+import '../models/settings.dart';
+import 'downloads_api.dart';
+import 'file_actions.dart';
 import 'speed_history.dart';
-import 'ws_server.dart';
 
-/// The application's single source of truth. Wraps the [DownloadX] engine,
-/// exposes a list of [DownloadVm]s, and drives a steady UI cadence:
+/// Owns the engine. Everything that controls downloads — the main window, the
+/// download windows, the browser extension and agents — goes through here.
 ///
-///  - structural changes (add / remove / state) notify *this* (list rebuilds)
-///  - per-download data notifies the matching [DownloadVm] (tile/detail repaint)
-///  - a periodic tick advances the speed charts via [ticker] + history buffers
-class DownloadService extends ChangeNotifier {
-  late final DownloadX manager;
-  late final DownloadXConfig _config;
-  late final SettingsStore _settingsStore;
-  late GlobalSettings settings;
+/// Notifies when the list, a phase or the settings change. Progress is reported
+/// by the individual [DownloadItem]s, and [ticker] advances the charts.
+class DownloadService extends ChangeNotifier implements DownloadsApi {
+  DownloadService._(this._manager, this._store, this._settings);
 
-  final List<DownloadVm> downloads = [];
-  final Map<String, DownloadVm> _byId = {};
-
-  /// Stacked per-download speed frames for the home-screen chart.
-  final SpeedHistory globalSpeedHistory = SpeedHistory();
-
-  /// Ticks ~2–3×/sec; chart widgets listen to repaint without rebuilding lists.
-  final ValueNotifier<int> ticker = ValueNotifier(0);
-
-  Timer? _tickTimer;
-  late final WsServer _ws;
-
-  /// Extension'dan openDialog:true ile gelen istekler buraya düşer.
-  /// UI (shell) bu stream'i dinleyip dialog açar.
-  final StreamController<({String url, DownloadOptions options})> _openDialogRequests =
-      StreamController.broadcast();
-  Stream<({String url, DownloadOptions options})> get openDialogRequests =>
-      _openDialogRequests.stream;
-
-  Future<void> init() async {
-    final defaultTarget = await _resolveDownloadsDir();
-    final support = await getApplicationSupportDirectory();
-    final sep = Platform.pathSeparator;
-    _settingsStore = SettingsStore('${support.path}${sep}settings.json', defaultTarget);
-    settings = await _settingsStore.load();
-
-    _config = DownloadXConfig(
+  static Future<DownloadService> open({
+    required String supportDir,
+    required String downloadsDir,
+    DownloadxIo? io,
+  }) async {
+    final store = SettingsStore(
+      '$supportDir${Platform.pathSeparator}settings.json',
+      Settings(targetPath: downloadsDir, mcpToken: newToken()),
+    );
+    final settings = await store.load();
+    // Also keeps a freshly generated token.
+    await store.save(settings);
+    final manager = await createDownloadX(DownloadXConfig(
+      io: io,
       targetPath: settings.targetPath,
-      cachePath: '${support.path}${sep}cache',
+      cachePath: '$supportDir${Platform.pathSeparator}cache',
       maxParallel: settings.maxParallel,
       speedLimit: settings.speedLimit,
       targetChunkCount: settings.targetChunkCount,
       minChunkSize: settings.minChunkSize,
+      chunkMode: settings.chunkMode,
       maxRetries: settings.maxRetries,
+      retryDelay: settings.retryDelay,
+      retryBackoff: settings.retryBackoff,
       requestTimeout: settings.requestTimeout,
       journal: settings.journal,
-    );
-    manager = await createDownloadX(_config);
-
+      headers: settings.headers,
+    ));
+    final service = DownloadService._(manager, store, settings);
+    manager.list().forEach(service._track);
     for (final d in manager.list()) {
-      _track(d);
+      if (d.state == DownloadState.completed) service._pinFolder(d.id);
     }
-    manager.emitter.on(_onEvent);
-    _tickTimer = Timer.periodic(const Duration(milliseconds: 400), (_) => _onTick());
+    manager.emitter.on(service._onEvent);
+    service._timer = Timer.periodic(tickInterval, (_) => service._tick());
+    return service;
+  }
 
-    _ws = WsServer(onMessage: _onWsMessage, onConnect: _onWsConnect);
-    await _ws.start();
+  static const tickInterval = Duration(milliseconds: 500);
 
+  final DownloadX _manager;
+  final SettingsStore _store;
+  Timer? _timer;
+
+  Settings _settings;
+  Settings get settings => _settings;
+
+  final Map<String, DownloadItem> _items = {};
+
+  /// Started, but waiting for a free slot. The engine doesn't report this.
+  final Set<String> _queued = {};
+  final Map<String, Map<String, double>> _chunkSpeeds = {};
+
+  /// Speed of each running download, for the overall chart.
+  final SpeedHistory totalHistory = SpeedHistory(capacity: 120);
+  final ValueNotifier<int> ticker = ValueNotifier(0);
+
+  /// Newest first.
+  List<DownloadItem> get items => _items.values.toList()
+    ..sort((a, b) => b.info.addedAt.compareTo(a.info.addedAt));
+
+  DownloadItem? item(String id) => _items[id];
+
+  int get totalSpeed =>
+      _items.values.fold(0, (sum, item) => sum + item.info.speed);
+
+  int count(bool Function(Phase) test) =>
+      _items.values.where((item) => test(item.info.phase)).length;
+
+  // -- Commands ---------------------------------------------------------------
+
+  @override
+  Future<({String id, bool existed})> add(AddRequest request) async {
+    final url = checkUrl(request.url);
+    final settings = checkSettings(request.settings, downloadSettingKeys);
+    if (!request.duplicate) {
+      final existing =
+          _manager.list().where((d) => d.url == url).firstOrNull;
+      if (existing != null) return (id: existing.id, existed: true);
+    }
+    // The engine derives the id from the URL, a second copy needs its own.
+    final taken = _manager.list().any((d) => d.url == url);
+    final id = taken ? newToken().replaceAll(RegExp('[^A-Za-z0-9]'), 'x') : null;
+    final download =
+        await _manager.addUrl(url, downloadOptions(settings, id: id));
+    _track(download);
+    notifyListeners();
+    if (request.autoStart) await start(download.id);
+    return (id: download.id, existed: false);
+  }
+
+  @override
+  Future<ProbeSummary> probe(String url, Map<String, String> headers) async {
+    try {
+      return ProbeSummary.of(await probeUrl(ProbeOptions(
+        fetch: _manager.io.fetch,
+        url: checkUrl(url),
+        headers: {..._manager.headers, ...headers},
+        timeoutMs: 15000,
+      )));
+    } on RequestError {
+      rethrow;
+    } catch (err) {
+      throw RequestError(describeError(err));
+    }
+  }
+
+  @override
+  Future<void> start(String id) async {
+    final d = _require(id);
+    if (d.state == DownloadState.completed) return;
+    // Before start(): a free slot makes it run right away.
+    if (!d.isRunning || d.isStopping) _queued.add(id);
+    await _manager.start(id);
+    _refresh(id);
     notifyListeners();
   }
 
-  // ---- queries ------------------------------------------------------------
-
-  DownloadVm? byId(String id) => _byId[id];
-
-  int get activeCount =>
-      downloads.where((vm) => vm.download.state == DownloadState.downloading).length;
-
-  double get totalSpeed {
-    var sum = 0.0;
-    for (final vm in downloads) {
-      if (vm.download.state == DownloadState.downloading) sum += vm.currentSpeed;
-    }
-    return sum;
+  @override
+  Future<void> pause(String id) async {
+    _require(id);
+    _queued.remove(id);
+    _manager.pause(id);
+    _refresh(id);
+    notifyListeners();
   }
-
-  // ---- commands -----------------------------------------------------------
-
-  Future<DownloadVm> addUrl(String url, {DownloadOptions? options, bool autoStart = true}) async {
-    final d = await manager.addUrl(url, options ?? const DownloadOptions());
-    var vm = _byId[d.id];
-    if (vm == null) {
-      vm = _track(d);
-      notifyListeners();
-    }
-    if (autoStart) await manager.start(d.id);
-    return vm;
-  }
-
-  DownloadX _managerFor(DownloadVm vm) =>
-      vm.id.startsWith(_demoPrefix) && _demoManager != null
-          ? _demoManager!
-          : manager;
-
-  Future<void> start(DownloadVm vm) => _managerFor(vm).start(vm.id);
-  void pause(DownloadVm vm) => _managerFor(vm).pause(vm.id);
 
   Future<void> startAll() async {
-    await manager.start();
-    await _demoManager?.start();
+    // Oldest first, the order they were added in.
+    for (final item in items.reversed) {
+      if (item.info.phase.canStart) await start(item.id);
+    }
   }
 
   void pauseAll() {
-    manager.pause();
-    _demoManager?.pause();
-  }
-
-  Future<void> remove(DownloadVm vm) async {
-    _byId.remove(vm.id);
-    downloads.remove(vm);
-    await _managerFor(vm).clear(vm.id);
-    vm.dispose();
+    _queued.clear();
+    _manager.pause();
+    _items.keys.forEach(_refresh);
     notifyListeners();
   }
 
-  // ---- dev demo -----------------------------------------------------------
-
-  static const _demoPrefix = 'demo-';
-  DownloadX? _demoManager;
-
-  /// True while the injected demo downloads are present.
-  bool get demoActive => downloads.any((vm) => vm.id.startsWith(_demoPrefix));
-
-  /// Toggle: inject two synthetic, slowly-streaming downloads (real engine,
-  /// fake I/O) when clean; clear them when present. Dev/debug only.
-  Future<void> toggleDemo() async {
-    if (demoActive) {
-      await _clearDemo();
-    } else {
-      await _startDemo();
-    }
+  /// Downloads again from the start, with the same settings.
+  @override
+  Future<void> restart(String id) async {
+    final old = _require(id);
+    final meta = old.meta;
+    final options = DownloadOptions(
+      id: id,
+      filename: meta.filename,
+      targetPath: meta.targetPath,
+      chunkMode: meta.chunkMode,
+      targetChunkCount: meta.targetChunkCount,
+      speedLimit: meta.speedLimit,
+      minChunkSize: meta.minChunkSize,
+      journal: meta.journal,
+      maxRetries: meta.maxRetries,
+      retryDelay: meta.retryDelay,
+      retryBackoff: meta.retryBackoff,
+      headers: meta.headers,
+      description: meta.description,
+      metadata: meta.metadata,
+    );
+    _queued.remove(id);
+    await _manager.clear(id);
+    await _manager.addUrl(old.url, options);
+    await start(id);
   }
 
-  Future<void> _startDemo() async {
-    final m = _demoManager ??= await _createDemoManager();
-    final specs = [
-      ('https://demo.local/alpha-24mb.bin', '${_demoPrefix}alpha'),
-      ('https://demo.local/beta-40mb.bin', '${_demoPrefix}beta'),
-      ('https://demo.local/gamma-stream.m3u8', '${_demoPrefix}gamma'),
-    ];
-    for (final (url, id) in specs) {
-      final d = await m.addUrl(url, DownloadOptions(id: id));
-      if (_byId[id] == null) _track(d);
-    }
+  @override
+  Future<void> remove(String id, {bool deleteFile = false}) async {
+    final d = _require(id);
+    final file = deleteFile && d.state == DownloadState.completed
+        ? File(d.targetFilePath)
+        : null;
+    _queued.remove(id);
+    _chunkSpeeds.remove(id);
+    // Not disposed: a widget may still hold it for this frame.
+    _items.remove(id);
     notifyListeners();
-    for (final (_, id) in specs) {
-      await m.start(id);
+    await _manager.clear(id);
+    if (file != null && await file.exists()) await file.delete();
+  }
+
+  Future<void> clearCompleted() async {
+    final done = items.where((i) => i.info.phase == Phase.completed);
+    await Future.wait([for (final item in done) remove(item.id)]);
+  }
+
+  @override
+  Future<void> configure(String id, Map<String, Object?> settings) async {
+    final d = _require(id);
+    final checked = checkSettings(settings, downloadSettingKeys);
+    if (d.state == DownloadState.completed &&
+        (checked.containsKey('filename') || checked.containsKey('targetPath'))) {
+      throw const RequestError('The file is finished and can no longer be moved');
     }
+    applyDownloadSettings(d, checked);
+    _refresh(id);
   }
 
-  Future<void> _clearDemo() async {
-    final m = _demoManager;
-    if (m == null) return;
-    final demos = downloads.where((vm) => vm.id.startsWith(_demoPrefix)).toList();
-    for (final vm in demos) {
-      await m.clear(vm.id);
-      _byId.remove(vm.id);
-      downloads.remove(vm);
-      vm.dispose();
+  @override
+  Future<List<LogLine>> logs(String id) async => _require(id).renderedLogs;
+
+  @override
+  Future<String> report(String id) async => _require(id).describeText();
+
+  @override
+  Future<void> openFile(String id) => openPath(_finishedPath(id));
+
+  @override
+  Future<void> showInFolder(String id) => revealPath(_finishedPath(id));
+
+  /// Path of a finished file.
+  String _finishedPath(String id) {
+    final d = _require(id);
+    if (d.state != DownloadState.completed) {
+      throw const RequestError('The download is not finished yet');
     }
+    return d.targetFilePath;
+  }
+
+  /// Changes settings by name. With [override] they also replace what single
+  /// downloads set for themselves.
+  Future<void> updateSettings(
+    Map<String, Object?> changes, {
+    bool override = false,
+  }) async {
+    final engine = {
+      for (final e in changes.entries)
+        if (Settings.engineKeys.contains(e.key)) e.key: e.value,
+    };
+    checkSettings(engine, Settings.engineKeys);
+    final next = _settings.merge(changes);
+    _settings = next;
+
+    if (engine.containsKey('targetPath')) {
+      _manager.setTargetPath(next.targetPath);
+      if (override) _eachUnfinished((d) => d.setTargetPath(null));
+    }
+    if (engine.containsKey('speedLimit')) {
+      _manager.setSpeedLimit(next.speedLimit);
+      if (override) _eachUnfinished((d) => d.setSpeedLimit(null));
+    }
+    if (engine.containsKey('maxParallel')) {
+      _manager.setMaxParallel(next.maxParallel);
+    }
+    if (engine.containsKey('targetChunkCount')) {
+      _manager.setTargetChunkCount(next.targetChunkCount, override: override);
+    }
+    if (engine.containsKey('minChunkSize')) {
+      _manager.setMinChunkSize(next.minChunkSize, override: override);
+    }
+    if (engine.containsKey('chunkMode')) {
+      _manager.setChunkMode(next.chunkMode, override: override);
+    }
+    if (engine.containsKey('maxRetries')) {
+      _manager.setMaxRetries(next.maxRetries, override: override);
+    }
+    if (engine.containsKey('retryDelay')) {
+      _manager.setRetryDelay(next.retryDelay, override: override);
+    }
+    if (engine.containsKey('retryBackoff')) {
+      _manager.setRetryBackoff(next.retryBackoff, override: override);
+    }
+    if (engine.containsKey('requestTimeout')) {
+      _manager.setRequestTimeout(next.requestTimeout);
+    }
+    if (engine.containsKey('journal')) {
+      _manager.setJournal(next.journal, override: override);
+    }
+    if (engine.containsKey('headers')) {
+      _manager.clearHeaders();
+      _manager.setHeaders(next.headers);
+    }
+    _items.keys.forEach(_refresh);
     notifyListeners();
+    await _store.save(next);
   }
 
-  Future<DownloadX> _createDemoManager() async {
-    final m = await createDownloadX(DownloadXConfig(
-      io: DemoIo(),
-      targetPath: '/demo/downloads',
-      cachePath: '/demo/cache',
-      maxParallel: settings.maxParallel,
-      speedLimit: settings.speedLimit,
-      targetChunkCount: settings.targetChunkCount,
-      minChunkSize: settings.minChunkSize,
-    ));
-    m.emitter.on(_onEvent);
-    return m;
+  /// Completes when [id] is finished, failed, paused or removed.
+  Future<void> whenSettled(String id) async {
+    final done = Completer<void>();
+    void check() {
+      final phase = _items[id]?.info.phase;
+      if ((phase == null || !phase.canPause) && !done.isCompleted) {
+        done.complete();
+      }
+    }
+
+    addListener(check);
+    check();
+    await done.future.whenComplete(() => removeListener(check));
   }
 
-  Future<void> applySettings(GlobalSettings s) async {
-    settings = s;
-    manager.setMaxParallel(s.maxParallel);
-    manager.setSpeedLimit(s.speedLimit);
-    manager.setTargetChunkCount(s.targetChunkCount);
-    manager.setMinChunkSize(s.minChunkSize);
-    manager.setTargetPath(s.targetPath);
-    manager.setJournal(s.journal);
-    _demoManager?.setMaxParallel(s.maxParallel);
-    _demoManager?.setSpeedLimit(s.speedLimit);
-    _demoManager?.setTargetChunkCount(s.targetChunkCount);
-    _demoManager?.setMinChunkSize(s.minChunkSize);
-    // No live setters exist for these — mutate the retained config in place
-    // (the engine reads them per attempt, so the change takes effect at once).
-    _config.maxRetries = s.maxRetries;
-    _config.requestTimeout = s.requestTimeout;
-    await _settingsStore.save(s);
-    _broadcastOptions();
-    notifyListeners();
+  // -- Internals --------------------------------------------------------------
+
+  void _eachUnfinished(void Function(Download) change) => _manager
+      .list()
+      .where((d) => d.state != DownloadState.completed)
+      .forEach(change);
+
+  Download _require(String id) =>
+      _manager.getDownload(id) ??
+      (throw RequestError('No download with id "$id"'));
+
+  /// Remembers where a finished file is, so that choosing another download
+  /// folder later doesn't make us look for it there.
+  void _pinFolder(String id) {
+    final d = _manager.getDownload(id);
+    if (d != null && d.meta.targetPath == null) d.setTargetPath(d.targetPath);
   }
 
-  // ---- internals ----------------------------------------------------------
+  void _track(Download d) =>
+      _items.putIfAbsent(d.id, () => DownloadItem(_describe(d)));
 
-  DownloadVm _track(Download d) {
-    final vm = DownloadVm(d);
-    downloads.add(vm);
-    _byId[d.id] = vm;
-    return vm;
+  DownloadInfo _describe(Download d) => DownloadInfo.of(
+        d,
+        queued: _queued.contains(d.id),
+        chunkSpeeds: _chunkSpeeds[d.id] ?? const {},
+      );
+
+  void _refresh(String id) {
+    final d = _manager.getDownload(id);
+    if (d != null) _items[id]?.update(_describe(d));
   }
 
   void _onEvent(DownloadEvent e) {
-    final vm = _byId[e.downloadId];
-    if (vm == null) return;
-    vm.onEvent(e);
-    if (e is StateChangeEvent || e is CompletedEvent || e is ErrorEvent) {
-      vm.refresh();
+    final id = e.downloadId;
+    if (!_items.containsKey(id)) {
+      // The engine adds the streams of an HLS master playlist by itself.
+      final d = _manager.getDownload(id);
+      if (d == null) return;
+      _track(d);
       notifyListeners();
-      _broadcastProgress();
-    } else if (e is ProgressEvent) {
-      // HLS progress events carry segment counts but no byte percent —
-      // refresh the vm so the tile repaints with the latest segment data.
-      vm.refresh();
+    }
+    switch (e) {
+      case ChunkProgressEvent():
+        (_chunkSpeeds[id] ??= {})[e.chunkId] = e.instantSpeed;
+      case ChunkLifecycleEvent() when e.status != ChunkStatus.downloading:
+        _chunkSpeeds[id]?.remove(e.chunkId);
+      case StateChangeEvent() || CompletedEvent() || ErrorEvent():
+        final state = _manager.getDownload(id)?.state;
+        if (state == DownloadState.probing) _queued.remove(id);
+        if (state == DownloadState.completed) _pinFolder(id);
+        if (state != DownloadState.downloading) _chunkSpeeds.remove(id);
+        _refresh(id);
+        notifyListeners();
+      default:
+        break;
     }
   }
 
-  static const _fileExtensions = [
-    'zip','gz','tar','rar','7z','bz2','xz','zst',
-    'iso','dmg','img','pkg','exe','msi','deb','rpm','apk',
-    'pdf','epub','mobi','djvu','torrent',
-    'mp4','mkv','avi','mov','webm','flv','wmv','m4v','ts','m3u8',
-    'mp3','flac','aac','wav','ogg','opus','m4a',
-  ];
-
-  Map<String, dynamic> _buildHandshake() => {
-    'type': 'handshake',
-    'coreVersion': '0.2.0',
-    'serverType': 'ui',
-    'options': {
-      'fileExtensions': _fileExtensions,
-      'browseMonitor': true,
-    },
-  };
-
-  void _onWsConnect(WebSocket socket) {
-    _ws.send(socket, _buildHandshake());
-  }
-
-  static DownloadOptions _parseOptions(Map<String, dynamic> msg) {
-    final raw = msg['options'] as Map<String, dynamic>? ?? {};
-    final rawHeaders = raw['headers'] as Map<String, dynamic>?;
-    final rawMeta = raw['metadata'] as Map<String, dynamic>?;
-    return DownloadOptions(
-      filename: raw['filename'] as String?,
-      description: raw['description'] as String?,
-      headers: rawHeaders?.map((k, v) => MapEntry(k, v.toString())),
-      metadata: rawMeta?.map((k, v) => MapEntry(k, v.toString())),
-    );
-  }
-
-  void _broadcastOptions() {
-    _ws.broadcast({
-      'type': 'options',
-      'options': {
-        'fileExtensions': _fileExtensions,
-        'browseMonitor': true,
-      },
-    });
-  }
-
-  void _broadcastProgress() {
-    _ws.broadcast({
-      'type': 'progress',
-      'downloads': downloads.map((vm) {
-        final total = vm.download.totalBytes;
-        final done = vm.download.downloadedBytes;
-        final pct = (total != null && total > 0) ? done / total * 100 : null;
-        return {
-          'id': vm.id,
-          'filename': vm.download.filename,
-          'state': vm.download.state.name,
-          'percent': pct,
-          'speed': vm.currentSpeed,
-        };
-      }).toList(),
-    });
-  }
-
-  void _onWsMessage(Map<String, dynamic> msg, WebSocket socket) {
-    switch (msg['action']) {
-      case 'add-url':
-        final url = msg['url'] as String?;
-        if (url != null) {
-          final options = _parseOptions(msg);
-          if (msg['openDialog'] == true) {
-            _openDialogRequests.add((url: url, options: options));
-          } else {
-            addUrl(url, options: options);
-          }
-        }
-      case 'list':
-        _ws.send(socket, {
-          'action': 'list',
-          'downloads': downloads.map((vm) {
-            final total = vm.download.totalBytes;
-            final done = vm.download.downloadedBytes;
-            final pct = (total != null && total > 0) ? done / total * 100 : null;
-            return {
-              'id': vm.id,
-              'filename': vm.download.filename,
-              'state': vm.download.state.name,
-              'percent': pct,
-              'speed': vm.currentSpeed,
-            };
-          }).toList(),
-        });
-    }
-  }
-
-  void _onTick() {
+  void _tick() {
     final frame = <String, double>{};
-    bool anyActive = false;
-    for (final vm in downloads) {
-      vm.tick();
-      if (vm.download.state == DownloadState.downloading) {
-        vm.refresh();
-        frame[vm.id] = vm.currentSpeed;
-        anyActive = true;
-      }
+    for (final item in _items.values) {
+      if (!item.info.phase.isRunning) continue;
+      _refresh(item.id);
+      item.tick();
+      frame[item.id] = item.info.speed.toDouble();
     }
-    final limit = settings.speedLimit > 0 ? settings.speedLimit.toDouble() : null;
-    globalSpeedHistory.push(frame, speedLimit: limit);
-    ticker.value = ticker.value + 1;
-    if (anyActive) _broadcastProgress();
+    totalHistory.push(frame);
+    ticker.value++;
   }
 
-  Future<String> _resolveDownloadsDir() async {
-    try {
-      final d = await getDownloadsDirectory();
-      if (d != null) return '${d.path}${Platform.pathSeparator}dlx';
-    } catch (_) {
-      /* unsupported on some platforms (e.g. Android) */
-    }
-    final docs = await getApplicationDocumentsDirectory();
-    return '${docs.path}${Platform.pathSeparator}dlx-downloads';
+  /// Pauses everything and waits until progress is on disk.
+  Future<void> shutdown() async {
+    _timer?.cancel();
+    final running = _manager.list().where((d) => d.isRunning).toList();
+    _manager.pause();
+    await Future.wait([for (final d in running) d.whenIdle()])
+        .timeout(const Duration(seconds: 5), onTimeout: () => const []);
+    await Future.wait([for (final d in running) d.persist()]);
   }
 
   @override
   void dispose() {
-    _tickTimer?.cancel();
+    _timer?.cancel();
     ticker.dispose();
-    _ws.stop();
     super.dispose();
   }
 }
+
+/// The trimmed URL, or a [RequestError] when it can't be downloaded.
+String checkUrl(String input) {
+  final url = input.trim();
+  final uri = Uri.tryParse(url);
+  if (uri == null || !{'http', 'https'}.contains(uri.scheme) || uri.host.isEmpty) {
+    throw const RequestError('Enter an http or https address');
+  }
+  return url;
+}
+
+/// Drops the exception class name from messages shown to people.
+String describeError(Object err) =>
+    err.toString().replaceFirst(RegExp(r'^[A-Za-z]*(Exception|Error):? ?'), '');
