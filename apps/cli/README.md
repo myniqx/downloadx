@@ -1,157 +1,175 @@
 # @downloadx/cli
 
-A daemon-based command-line download manager built on
-[`@downloadx/core`](https://npmjs.com/package/@downloadx/core).
+A command-line download manager built on
+[`@downloadx/core`](https://npmjs.com/package/@downloadx/core): parallel chunks,
+resume, HLS, speed limits.
 
-`downloadx` keeps downloads running in the background through a small daemon
-that the CLI talks to over a Unix domain socket. You add a URL once, log out,
-log back in days later, and the download is still progressing — or already
-sitting in your target directory. Live progress is available via a TUI or
-NDJSON stream suitable for scripts and LLM/agent consumers.
+Downloads run in a small background process, so they go on after the terminal is
+closed. The process starts with the first command and ends by itself when there is
+nothing left to do.
 
-> Need the library itself (to embed downloads in your own app)? See
-> [`@downloadx/core`](https://npmjs.com/package/@downloadx/core).
-
-> **Platform:** Linux and macOS only. The daemon relies on Unix domain sockets
-> and is not supported on Windows.
-
-## Install
+> **Platform:** Linux and macOS. Windows is not supported.
 
 ```bash
 npm install -g @downloadx/cli
 ```
 
-This puts the `downloadx` command on your `PATH`. The daemon is spawned
-automatically on the first command and shuts down with `downloadx stop`.
+## Quick start
+
+```bash
+downloadx add https://example.com/file.zip          # start in the background
+downloadx add <url> --targetPath ~/Downloads --speedLimit 3mb
+downloadx list                                      # numbers, progress, files
+downloadx watch                                     # live view
+downloadx pause 1
+downloadx resume 1
+```
+
+`downloadx help` lists everything, `downloadx help <command>` shows the options
+and examples of one command.
 
 ## Commands
 
-```
-downloadx add --url <url> [--filename <name>] [--description <text>]
-              [--speedLimit <n>] [--targetPath <dir>]
-              [--targetChunkCount <n>] [--minChunkSize <n>] [--journal true|false]
-              [--metadata.key <val>] [--headers.Key <val>]
-downloadx list [--json]                               List all downloads
-downloadx status  --id <#|id> [--json]                Detailed status for a download
-downloadx pause   --id <#|id> | --all                 Pause one or all downloads
-downloadx resume  --id <#|id> | --all                 Resume one or all downloads
-downloadx restart --id <#|id> [--force] | --all       Restart from scratch, keeps list position
-downloadx cancel  --id <#|id> | --all                 Cancel one or all downloads
-downloadx clear   --id <#|id> [--force]               Remove from list (confirms if incomplete)
-downloadx clear   --all [--force]                     Remove all (confirms incomplete ones)
-downloadx clear   --completed                         Remove only completed downloads
-downloadx watch [--simple|--json]                     Live progress view
-downloadx stop                                        Shut down the daemon
+| Command             | What it does                                                        |
+| ------------------- | ------------------------------------------------------------------- |
+| `add <url>...`      | Add downloads and start them. `--wait`, `--no-start`, `--id <name>` |
+| `probe <url>`       | Size, name and resume support, without downloading                  |
+| `wait <#\|id>...`   | Wait until downloads have ended. `--timeout 10m`                    |
+| `list`              | All downloads. `--state error`                                      |
+| `status <#\|id>`    | One download in detail                                              |
+| `logs <#\|id>`      | What happened to it. `--level warn`, `--limit 20`                   |
+| `watch [#\|id]...`  | Live progress. `--simple`, `--json`                                 |
+| `pause <#\|id>...`  | Pause                                                               |
+| `resume <#\|id>...` | Start or continue, also after an error                              |
+| `restart <#\|id>...`| Download again from zero with the same settings                     |
+| `cancel <#\|id>...` | Stop and mark as cancelled                                          |
+| `clear <#\|id>...`  | Remove from the list. Finished files are never deleted              |
+| `set [key] [value]` | Change a setting, with `--id` for one download                      |
+| `get [key]`         | Show settings                                                       |
+| `info` / `stop`     | State of the background process / end it                            |
 
-downloadx set <key> <value> [--id <#|id>] [--override]   Set a config value
-downloadx get [key] [--id <#|id>] [--json]               Get one or all config values
-```
-
-`<#>` refers to the index shown by `list` (e.g. `1`, `2`, `#1`, `#2`).
-
-`restart` deletes `.part` files and restarts from byte zero. It always asks
-for confirmation unless `--force` is passed. The download keeps its position
-in the list and its original `addedAt` timestamp.
-
-`clear` only removes the entry from the list and deletes in-progress `.part`,
-`.meta`, and `.journal` files — it never touches the finished file in the
-target directory.
-
-`watch --json` emits one self-contained JSON event per line (progress, chunk
-progress, state changes, diagnostics) — a stable interface for scripts and
-LLM/agent consumers. `status --json` prints the full `describe()` report.
-
-## Configuration
-
-Config is stored in `~/.local/share/downloadx/config.json` and applied live
-without restarting the daemon.
-
-| Key                | Default                              | Description                                                                                                        |
-| ------------------ | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------ |
-| `maxParallel`      | `3`                                  | Max concurrent active downloads                                                                                    |
-| `speedLimit`       | `0`                                  | Global speed cap shared by all downloads. `0` = unlimited. Accepts `500kb`, `3mb`, `1.5gb` or raw bytes            |
-| `targetPath`       | `~/.local/share/downloadx/downloads` | Default directory for completed files                                                                              |
-| `targetChunkCount` | `4`                                  | Target number of parallel chunks per download. Takes effect on the next split decision for active downloads        |
-| `minChunkSize`     | `1mb`                                | Minimum chunk size before splitting stops. Accepts `500kb`, `1mb`, etc. Takes effect on the next split decision    |
-| `journal`          | `true`                               | Write an NDJSON diagnostic log (`.downloadx.log`) next to each download. Takes effect on the next diagnostic event |
-
-### Global keys
-
-| Key                | Default                              | Description                                                                                                        |
-| ------------------ | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------ |
-| `maxParallel`      | `3`                                  | Max concurrent active downloads                                                                                    |
-| `speedLimit`       | `0`                                  | Global speed cap shared by all downloads. `0` = unlimited. Accepts `500kb`, `3mb`, `1.5gb` or raw bytes            |
-| `targetPath`       | `~/.local/share/downloadx/downloads` | Default directory for completed files                                                                              |
-| `targetChunkCount` | `4`                                  | Target number of parallel chunks per download                                                                      |
-| `minChunkSize`     | `1mb`                                | Minimum chunk size before splitting stops. Accepts `500kb`, `1mb`, etc.                                            |
-| `journal`          | `true`                               | Write an NDJSON diagnostic log (`.downloadx.log`) next to each download                                            |
-| `headers`          | `{}`                                 | Default HTTP headers sent with every request. Use dot-notation: `set headers.Authorization "Bearer x"`             |
-
-### Per-download keys (`set --id`)
-
-The following keys can be overridden per download. Set at add time as flags or
-later via `set --id`. Setting a key to `null` clears the override and reverts
-to the global value.
-
-| Key                | Description                                                                                           |
-| ------------------ | ----------------------------------------------------------------------------------------------------- |
-| `speedLimit`       | Per-download speed cap. `null` = follow global                                                        |
-| `targetPath`       | Override the destination directory for this download. `null` = follow global                          |
-| `targetChunkCount` | Override chunk count. `null` = follow global                                                          |
-| `minChunkSize`     | Override minimum chunk size. `null` = follow global                                                   |
-| `journal`          | Override journal setting. `null` = follow global                                                      |
-| `filename`         | Override the final filename. `null` = use probe/URL-derived name                                      |
-| `description`      | Free-form note attached to this download. `null` = clear                                              |
-| `metadata`         | Arbitrary key/value data. Use dot-notation: `set metadata.tag anime --id #1`. `null` = clear all     |
-| `headers`          | Per-download HTTP headers merged on top of global (`effective = {...global, ...local}`). Use dot-notation. `null` = clear local overrides |
-
-### Global propagation
-
-When you change a global key like `targetChunkCount` or `minChunkSize`,
-downloads that still carry the old global value pick up the new value. Downloads
-with a per-download override are left alone unless you pass `--override`, which
-forces the new value onto every download.
-
-When `get --id` is used, the returned value is the **effective** value (global
-fallback when no override is set). Use `get --id --json` for machine-readable output.
-
-### JSON output
-
-`list`, `get`, and `set` (when listing keys) all support `--json` to emit
-raw JSON instead of formatted text — useful for scripts and agent consumers.
+`<#|id>` is the number shown by `list`, the id, or the start of the id. Write `1`
+or `'#1'`; an unquoted `#1` is a comment in most shells. Instead of naming
+downloads, use `--all` or `--state <state>`:
 
 ```bash
-downloadx set maxParallel 5
-downloadx set speedLimit 3mb
-downloadx set targetPath ~/Downloads
-downloadx set headers.Authorization "Bearer token"     # global header
-downloadx set speedLimit 1mb --id 2                    # limit only download #2
-downloadx set headers.X-Custom myval --id 2            # per-download header
-downloadx set speedLimit null --id 2                   # clear override → follow global
-downloadx set minChunkSize 2mb --override              # force onto every download
-downloadx get                                          # show all config values
-downloadx get --json                                   # machine-readable
-downloadx get speedLimit                               # show one value
-downloadx get --id 2 --json                            # per-download effective values
+downloadx resume --state error
+downloadx clear --completed
 ```
 
-The daemon's cache directory (`~/.local/share/downloadx/cache`) is fixed at
-daemon startup and is not a runtime-configurable key. In-progress `.part`
-files are stored there as `{id}.part` — independent of the filename — so
-renaming a download mid-flight never loses progress.
+States: `idle`, `queued`, `probing`, `downloading`, `paused`, `completed`,
+`error`, `cancelled`.
+
+## Settings
+
+Every setting has one name. It is an option of `add`, and a key of `set` and `get`:
+
+```bash
+downloadx add <url> --speedLimit 1mb      # when adding
+downloadx set speedLimit 1mb --id 2       # one download, also while it runs
+downloadx set speedLimit 3mb              # global
+downloadx set speedLimit null --id 2      # back to the global value
+downloadx get --id 2                      # values in effect
+```
+
+| Setting            | Default        | For         | Description                                              |
+| ------------------ | -------------- | ----------- | -------------------------------------------------------- |
+| **Files**          |                |             |                                                          |
+| `targetPath`       | data directory | both        | Directory for finished files                             |
+| `filename`         | from server    | download    | Name of the finished file                                |
+| **Speed**          |                |             |                                                          |
+| `speedLimit`       | `0`            | both        | Bytes per second, `0` = unlimited. The global limit is shared by all downloads |
+| `maxParallel`      | `3`            | global      | Downloads running at the same time                       |
+| `targetChunkCount` | `4`            | both        | Parallel connections per download                        |
+| `minChunkSize`     | `1mb`          | both        | Chunks smaller than this are not split further           |
+| `chunkMode`        | `auto`         | both        | `auto` or `single` (one connection)                      |
+| **Network**        |                |             |                                                          |
+| `headers.<key>`    | none           | both        | HTTP headers; per-download ones are added to the global  |
+| `maxRetries`       | `5`            | both        | Failed attempts in a row before giving up                |
+| `retryDelay`       | `1s`           | both        | Wait before the first retry                              |
+| `retryBackoff`     | `2`            | both        | The wait is multiplied by this after every retry         |
+| `requestTimeout`   | `30s`          | global      | Retry a connection that sends no data for this long      |
+| **Notes**          |                |             |                                                          |
+| `description`      | none           | download    | Free-form note                                           |
+| `metadata.<key>`   | none           | download    | Your own key/value data                                  |
+| `journal`          | `true`         | both        | NDJSON event file for each download, in the cache directory |
+
+Sizes: `500kb`, `3mb`, `1.5gb`. Times: `500ms`, `30s`, `5m`. `null` restores the
+default. A global change does not touch downloads with their own value unless
+`--override` is given.
+
+Headers work in both styles:
+
+```bash
+downloadx add <url> --headers.Authorization "Bearer x"
+downloadx add <url> -H "Authorization: Bearer x"
+```
+
+They are stored unencrypted in the data directory.
+
+## Scripts and AI agents
+
+```bash
+downloadx add <url> --wait --timeout 90s --json
+```
+
+prints an array with one object per download once they have ended:
+
+```json
+[
+  {
+    "created": true,
+    "index": 1,
+    "id": "5a1c9e0f3b7d2468",
+    "state": "completed",
+    "filename": "file.zip",
+    "filePath": "/home/me/.local/share/downloadx/downloads/file.zip",
+    "percent": 100,
+    "errorMessage": null
+  }
+]
+```
+
+(shortened; `list --json` returns the same fields)
+
+- Every command takes `--json`. The result goes to stdout. Errors go to stderr as
+  `{"error":{"code","message","hint"}}`.
+- Without a terminal nothing asks a question: `restart`, and `clear` for unfinished
+  downloads, need `--force`.
+- `downloadx help --json` describes all commands, options, settings and exit codes.
+- `watch --json` prints one event per line and never ends; use `wait` to wait.
+- An HLS master playlist completes with a `streams` list. Each entry is a download
+  of its own; `resume` the quality you want.
+
+| Exit code | Meaning                                                        |
+| --------- | -------------------------------------------------------------- |
+| `0`       | Success                                                        |
+| `1`       | Other error                                                    |
+| `2`       | Wrong arguments, or `--force` is needed                        |
+| `3`       | No such download                                               |
+| `4`       | Waited for a download that did not complete                    |
+| `5`       | `--timeout` passed; the downloads go on                        |
+| `6`       | A background process of another version runs: `downloadx stop` |
+
+## Files
+
+Everything is in `~/.local/share/downloadx` (`$XDG_DATA_HOME/downloadx`, or
+`$WORKING_DIR` when set): `config.json`, `daemon.log`, `cache/` with partial data,
+and `downloads/` as the default target.
 
 ## Development
 
 ```bash
 bun install
-bun run --filter @downloadx/cli test       # vitest integration suite
+bun run --filter @downloadx/core build     # the CLI uses its build output
+bun run --filter @downloadx/cli test       # builds the CLI, then runs the tests
 bun run --filter @downloadx/cli typecheck
-bun run --filter @downloadx/cli build
+bun run --filter @downloadx/cli lint
 ```
 
-The integration tests spin up a real daemon process per test against a
-temporary working directory, so they exercise the full IPC path, persistence,
-and command surface.
+Commands and options are declared in `src/cli/spec.ts`, settings in
+`src/shared/settings.ts`; parser and help are derived from them. The integration
+tests run the built CLI with a real daemon against a local HTTP server.
 
 ## License
 

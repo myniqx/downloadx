@@ -80,17 +80,24 @@ completion.
 
 ## CLI — `apps/cli/src/`
 
-| File                | Responsibility                                                                                                                                                                                                                                                  |
-| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `cli.ts`            | Entry point: dispatches to daemon mode or CLI mode.                                                                                                                                                                                                             |
-| `constants.ts`      | Socket path, pid/log/data locations, downloads dir.                                                                                                                                                                                                             |
-| `ipc.ts`            | The wire protocol: request/response/event types shared by daemon and client. Newline-delimited JSON over a Unix socket.                                                                                                                                         |
-| `daemon/index.ts`   | Socket server, request routing, daemon lifecycle (pid file, auto-shutdown when idle).                                                                                                                                                                           |
-| `daemon/manager.ts` | Bridges the library to the daemon: builds the Node `InjectedFunctions` (`makeIo` — note `openRw`, which never truncates), creates `DownloadX` instances per target path (with `journal: true`), relays library events to IPC sinks, exposes `describeDownload`. |
-| `daemon/store.ts`   | Persistent registry of download entries (survives daemon restarts; `restoreDownloads` re-attaches on boot).                                                                                                                                                     |
-| `cli/index.ts`      | Argument parsing and command dispatch; help text.                                                                                                                                                                                                               |
-| `cli/client.ts`     | Socket client: `ensureDaemon` (spawn if missing), `sendRequest`, `openWatchStream`.                                                                                                                                                                             |
-| `cli/commands/*.ts` | One file per command. `watch.ts` has the TUI renderer plus `--simple` and `--json` (NDJSON) modes; `status.ts` renders `describe()` as text or JSON.                                                                                                            |
+| File                 | Responsibility                                                                                                   |
+| -------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `cli.ts`             | Entry point: dispatches to daemon mode or CLI mode.                                                              |
+| `constants.ts`       | Version, socket path, pid/log/data locations.                                                                    |
+| `ipc.ts`             | The wire protocol: request/result types per command, events, framing. Newline-delimited JSON over a Unix socket. |
+| `shared/settings.ts` | The single list of settings with parsing and access. `add` flags, `set`, `get`, config file and help use it.     |
+| `shared/errors.ts`   | `DxError`: error code, hint and exit code.                                                                       |
+| `shared/format.ts`   | Sizes and durations, parsing and printing.                                                                       |
+| `daemon/index.ts`    | Socket server, request routing, single-instance start lock, idle and graceful shutdown.                          |
+| `daemon/manager.ts`  | `DaemonManager`: wraps `DownloadX` with lookup by index/id, queue state, restart, wait and event relay.          |
+| `daemon/io.ts`       | Node `InjectedFunctions` (note `openRw`, which never truncates).                                                 |
+| `daemon/config.ts`   | Loads and saves the global settings.                                                                             |
+| `cli/spec.ts`        | Declares all commands and flags. Parser, help and `help --json` are derived from it.                             |
+| `cli/args.ts`        | Argument parser, suggestions for typos.                                                                          |
+| `cli/commands.ts`    | One handler per command.                                                                                         |
+| `cli/client.ts`      | Socket client: `ensureDaemon`, `request`, `openWatchStream`.                                                     |
+| `cli/output.ts`      | Human-readable output, colors, confirmation.                                                                     |
+| `cli/watch.ts`       | Live view plus `--simple` and `--json` (NDJSON).                                                                 |
 
 ## Rules
 
@@ -106,7 +113,7 @@ completion.
    A negative remaining size is the canary for this class of bug.
 3. **Never truncate the part file once writes have started.** Random-access
    writers race; any I/O implementation must create-or-open without
-   truncation (`r+` → `wx` → `r+`, see `openRw` in the CLI manager and the
+   truncation (`r+` → `wx` → `r+`, see `openRw` in the CLI's `daemon/io.ts` and the
    README quick start). Pre-allocation (`io.truncate`) runs only before the
    drive loop.
 4. **A ranged response must be `206`.** If a Range header was sent and `200`
@@ -152,7 +159,7 @@ in between:
 - **Fully live**: the value is read on every decision point (e.g. per-chunk
   split logic, throttle capacity). It must be accepted in the constructor
   **and** exposed via a `setX()` method on both `Download` and `DownloadX`.
-  The CLI `set` command must also support it.
+  The CLI supports it through an entry in `apps/cli/src/shared/settings.ts`.
 
 If you are unsure, grep for every read site of the field. If all reads happen
 after a single initialisation moment (probe, meta load, `planChunks`) it is

@@ -1,6 +1,6 @@
 {
   "name": "@downloadx/cli",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Daemon-based CLI for downloadx — parallel chunked downloads via Unix socket IPC.",
   "keywords": [
     "cli",
@@ -42,23 +42,27 @@
     "access": "public"
   },
   "scripts": {
-    "build": "tsup",
+    "build": "tsdown",
     "dx": "node ./dist/cli.js",
     "dev": "bun run src/cli.ts",
+    "pretest": "tsdown",
     "test": "vitest run",
     "test:watch": "vitest",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "lint": "oxlint --type-aware --deny-warnings src tests"
   },
   "dependencies": {
-    "@downloadx/core": "^0.2.0"
+    "@downloadx/core": "^0.4.0"
   },
   "devDependencies": {
-    "@types/node": "^22.0.0",
-    "tsup": "^8.3.0",
-    "typescript": "^5.6.0",
-    "vitest": "^2.1.0"
+    "@types/node": "^26.6.12",
+    "oxlint": "^1.100.0",
+    "oxlint-tsgolint": "^7.1.2000",
+    "tsdown": "^0.23.13",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=18.17"
   }
 }

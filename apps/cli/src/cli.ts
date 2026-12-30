@@ -1,16 +1,17 @@
 import { runCli } from './cli/index.ts';
 import { runDaemon } from './daemon/index.ts';
+import { errorMessage } from './shared/errors.ts';
 
 const argv = process.argv.slice(2);
 
-try {
-  if (argv[0] === '--daemon') {
+if (argv[0] === '--daemon') {
+  try {
     await runDaemon();
-  } else {
-    await runCli(argv);
+  } catch (err) {
+    // stderr goes to the daemon log.
+    console.error(`[${new Date().toISOString()}] Daemon failed to start: ${errorMessage(err)}`);
+    process.exit(1);
   }
-} catch (err) {
-  const msg = err instanceof Error ? err.message : String(err);
-  console.error(`error: ${msg}`);
-  process.exit(1);
+} else {
+  process.exitCode = await runCli(argv);
 }
