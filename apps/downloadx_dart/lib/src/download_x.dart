@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'config.dart';
 import 'constants.dart';
 import 'download.dart';
@@ -25,18 +27,23 @@ class DownloadX implements DlxContext {
 
   /// Manager-wide bandwidth cap shared by ALL downloads (0 = unlimited).
   /// Per-download `speedLimit` still applies on top.
-  final Throttle _sharedThrottle = Throttle(0);
+  final Throttle _sharedThrottle;
+
+  /// Removals in progress; re-adding the same id waits for them.
+  final Map<String, Future<void>> _clearing = {};
+
+  /// Running downloads whose end will wake up the queue.
+  final Set<Download> _watched = {};
 
   DownloadX(DownloadXConfig config)
-      : _baseConfig = config,
+      // Setters change these values, so don't write into the caller's object.
+      : _baseConfig = _copyConfig(config),
         _io = config.io ?? NativeIo(),
         _maxParallel = config.maxParallel ?? DefaultConfig.maxParallel,
         _targetPath = config.targetPath,
-        _cachePath = config.cachePath ?? config.targetPath {
-    if (config.speedLimit != null && config.speedLimit! > 0) {
-      _sharedThrottle.setCapacity(config.speedLimit!);
-    }
-  }
+        _cachePath = config.cachePath ?? config.targetPath,
+        _sharedThrottle =
+            Throttle(config.speedLimit ?? DefaultConfig.speedLimit);
 
   /// Scans `cachePath` for persisted meta files and rebuilds the in-memory
   /// download list. Safe to call multiple times.
@@ -58,6 +65,7 @@ class DownloadX implements DlxContext {
   Future<Download> addUrl(String url,
       [DownloadOptions options = const DownloadOptions()]) async {
     final id = options.id ?? _hashUrl(url);
+    await _clearing[id];
     final existing = _downloads[id];
     if (existing != null) return existing;
     final download = Download(id, url, options, this);
@@ -65,12 +73,10 @@ class DownloadX implements DlxContext {
     _downloads[id] = download;
     _unrelay[id] = unrelay;
 
-    await _io.mkdir(_cachePath);
-    await persistMeta(_io, MetaLocator(dir: _cachePath, id: id), download.meta);
+    await download.persist();
 
     if (options.autoStart == true) {
-      // ignore: unawaited_futures
-      start(id);
+      unawaited(start(id));
     }
     return download;
   }
@@ -92,10 +98,10 @@ class DownloadX implements DlxContext {
   /// Pause one (or all, when [id] omitted) downloads.
   void pause([String? id]) {
     if (id == null) {
+      _queue.clear();
       for (final d in _downloads.values) {
         d.pause();
       }
-      _queue.clear();
       return;
     }
     final d = _downloads[id];
@@ -108,22 +114,24 @@ class DownloadX implements DlxContext {
   /// all) downloads. Works on completed downloads too.
   Future<void> clear([String? id]) async {
     if (id == null) {
-      await Future.wait(_downloads.values.map((d) => d.clear()));
-      for (final unrelay in _unrelay.values) {
-        unrelay();
-      }
-      _unrelay.clear();
-      _downloads.clear();
+      // Empty the queue first, or finishing runs would launch what's in it.
       _queue.clear();
+      await Future.wait(_downloads.keys.toList().map(_remove));
       return;
     }
-    final d = _downloads[id];
-    if (d == null) return;
-    await d.clear();
-    _unrelay[id]?.call();
-    _unrelay.remove(id);
-    _downloads.remove(id);
-    _queue.remove(d);
+    await (_clearing[id] ?? _remove(id));
+  }
+
+  Future<void> _remove(String id) {
+    final download = _downloads.remove(id);
+    if (download == null) return Future.value();
+    _queue.remove(download);
+    final unrelay = _unrelay.remove(id);
+    return _clearing[id] = download.clear().whenComplete(() {
+      unrelay?.call();
+      // Block body: returning the removed future would deadlock.
+      _clearing.remove(id);
+    });
   }
 
   /// Returns the [Download] with [id], or null when not registered.
@@ -219,10 +227,14 @@ class DownloadX implements DlxContext {
   @override
   Map<String, String> get headers => _baseConfig.headers ?? const {};
 
+  /// Chunking strategy for downloads without their own `chunkMode`.
+  @override
+  ChunkMode get chunkMode => _baseConfig.chunkMode ?? DefaultConfig.chunkMode;
+
   /// Merge HTTP headers into the global headers config.
-  /// null value for a key removes that header. Pass null patch to clear all.
+  /// null value for a key removes that header; see [clearHeaders].
   void setHeaders(Map<String, String?> patch) {
-    final current = _baseConfig.headers ?? {};
+    final current = {...?_baseConfig.headers};
     for (final entry in patch.entries) {
       if (entry.value == null) {
         current.remove(entry.key);
@@ -279,36 +291,61 @@ class DownloadX implements DlxContext {
         'retryBackoff': retryBackoff,
         'speedSampleWindow': speedSampleWindow,
         'requestTimeout': requestTimeout,
-        'chunkMode': (_baseConfig.chunkMode ?? DefaultConfig.chunkMode).name,
+        'chunkMode': chunkMode.name,
         'journal': journal,
-        'headers': headers,
+        'headers': {...headers},
       };
 
   void _enqueue(Download download) {
-    if (download.state == DownloadState.completed ||
-        download.state == DownloadState.downloading) {
-      return;
-    }
-    if (_queue.contains(download)) return;
-    _queue.add(download);
+    if (download.state == DownloadState.completed) return;
+    // A download that is still pausing has to run again afterwards.
+    if (download.isRunning && !download.isStopping) return;
+    if (!_queue.contains(download)) _queue.add(download);
   }
 
+  /// Starts queued downloads while fewer than `maxParallel` are running.
   void _pump() {
-    final active = _downloads.values
-        .where((d) =>
-            d.state == DownloadState.downloading ||
-            d.state == DownloadState.probing)
-        .length;
-    var slots = _maxParallel - active;
-    if (slots < 0) slots = 0;
-    while (slots > 0 && _queue.isNotEmpty) {
+    var running = 0;
+    for (final d in _downloads.values) {
+      if (!d.isRunning) continue;
+      running += 1;
+      _watch(d);
+    }
+    while (running < _maxParallel && _queue.isNotEmpty) {
       final next = _queue.removeAt(0);
-      slots -= 1;
-      // A slot frees up on completion — wake up anyone else in the queue.
-      next.start().whenComplete(_pump);
+      unawaited(next.start());
+      _watch(next);
+      running += 1;
     }
   }
+
+  /// Pumps the queue once [download] ends, no matter who started it.
+  void _watch(Download download) {
+    if (!_watched.add(download)) return;
+    unawaited(download.whenIdle().whenComplete(() {
+      _watched.remove(download);
+      _pump();
+    }));
+  }
 }
+
+DownloadXConfig _copyConfig(DownloadXConfig config) => DownloadXConfig(
+      io: config.io,
+      targetPath: config.targetPath,
+      cachePath: config.cachePath,
+      maxParallel: config.maxParallel,
+      chunkMode: config.chunkMode,
+      targetChunkCount: config.targetChunkCount,
+      minChunkSize: config.minChunkSize,
+      maxRetries: config.maxRetries,
+      retryDelay: config.retryDelay,
+      retryBackoff: config.retryBackoff,
+      speedSampleWindow: config.speedSampleWindow,
+      speedLimit: config.speedLimit,
+      headers: {...?config.headers},
+      requestTimeout: config.requestTimeout,
+      journal: config.journal,
+    );
 
 /// Build a [DownloadX] and rehydrate any persisted downloads in `cachePath`.
 /// Restored downloads stay in their last persisted state (no autostart).

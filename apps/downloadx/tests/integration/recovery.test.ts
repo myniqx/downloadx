@@ -89,6 +89,19 @@ describe('recovery from failed chunks', () => {
 });
 
 describe('manager lifecycle', () => {
+  it('pause() inside the first state change stops the run', async () => {
+    const h = setup();
+    h.fetch.route(URL_A, { body: makeBytes(200) });
+    const d = await h.manager.addUrl(URL_A);
+    const dispose = d.emitter.on('stateChange', () => d.pause());
+    await d.start();
+    expect(d.state).toBe('paused');
+
+    dispose();
+    await d.start();
+    expect(d.state).toBe('completed');
+  });
+
   it('pause() withdraws a start() that is still waiting for the old run', async () => {
     const h = setup({ targetChunkCount: 1 });
     h.fetch.route(URL_A, { body: makeBytes(200), streamChunks: [50, 50, 50, 50] });

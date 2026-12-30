@@ -42,6 +42,18 @@ class HlsByteRange {
   const HlsByteRange({required this.offset, required this.length});
 }
 
+/// An initialization section (`#EXT-X-MAP`) that segments depend on.
+class HlsInitSection {
+  /// Absolute URI of the section.
+  final String uri;
+
+  /// Byte range within [uri], or null for the full resource.
+  final HlsByteRange? byteRange;
+
+  /// Creates an [HlsInitSection].
+  const HlsInitSection({required this.uri, this.byteRange});
+}
+
 /// A single media segment from an HLS media playlist.
 class HlsSegment {
   /// Absolute URI of the segment.
@@ -53,11 +65,15 @@ class HlsSegment {
   /// Byte range within the segment URI, or null for the full resource.
   final HlsByteRange? byteRange;
 
+  /// Initialization section (`#EXT-X-MAP`) this segment depends on.
+  final HlsInitSection? map;
+
   /// Creates an [HlsSegment].
   const HlsSegment({
     required this.uri,
     required this.durationSec,
     this.byteRange,
+    this.map,
   });
 }
 
@@ -75,11 +91,15 @@ class HlsMediaPlaylist {
   /// True when #EXT-X-ENDLIST is absent — live stream, not supported.
   final bool isLive;
 
+  /// METHOD of the first `#EXT-X-KEY` that encrypts segments, if any.
+  final String? encryption;
+
   /// Creates an [HlsMediaPlaylist].
   const HlsMediaPlaylist({
     required this.segments,
     required this.totalDurationSec,
     required this.targetDuration,
     required this.isLive,
+    this.encryption,
   });
 }

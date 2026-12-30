@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:downloadx/downloadx.dart';
@@ -186,6 +187,30 @@ void main() {
       final d = await h.manager.addUrl(playlistUrl);
       await d.start();
       expect(d.state, DownloadState.completed);
+    });
+
+    test('HLS-11 a hanging playlist request honours cancel and requestTimeout',
+        () async {
+      Future<Download> hang(Harness h) {
+        routePlaylist(h.io, playlistUrl, ['#EXTINF:5,', 's0.ts', _endList]);
+        // The probe succeeds; only the playlist body request never answers.
+        h.io.fetchHook = (url, init, proceed) => init?.method == 'HEAD'
+            ? proceed()
+            : Completer<FetchResponse>().future;
+        return h.manager.addUrl(playlistUrl);
+      }
+
+      final cancelled = await hang(await Harness.create());
+      final run = cancelled.start();
+      await sleep(30);
+      cancelled.cancel();
+      expect(await settlesWithin(run, 500), isTrue);
+      expect(cancelled.state, DownloadState.cancelled);
+
+      final timedOut =
+          await hang(await Harness.create(requestTimeout: 50, maxRetries: 0));
+      expect(await settlesWithin(timedOut.start(), 1000), isTrue);
+      expect(timedOut.state, DownloadState.error);
     });
   });
 }

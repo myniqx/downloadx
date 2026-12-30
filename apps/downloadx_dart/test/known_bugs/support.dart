@@ -123,6 +123,11 @@ Future<void> pauseAfter(Download d, int bytes) async {
   await run;
 }
 
+/// First byte asked for by a request's `Range` header; 0 without one.
+int rangeStart(FetchInit? init) => int.parse(
+    RegExp(r'bytes=(\d+)').firstMatch(init?.headers?['Range'] ?? '')?.group(1) ??
+        '0');
+
 int bodyGets(MockIo io) =>
     io.fetcher.requests.where((r) => r.method == 'GET').length;
 

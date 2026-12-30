@@ -1,4 +1,5 @@
 import 'dart:io' show HttpServer, gzip;
+import 'dart:math' show max;
 
 import 'package:downloadx/downloadx.dart';
 import 'package:test/test.dart';
@@ -26,7 +27,11 @@ void main() {
       h.io.fetchHook = (url, init, proceed) async {
         final res = await proceed();
         if (init?.method == 'HEAD') return res;
-        return CustomResponse(res, body: Stream.value(body.sublist(0, 120)));
+        // The server never gets past byte 120, no matter where a request
+        // starts.
+        final start = rangeStart(init);
+        return CustomResponse(res,
+            body: Stream.value(body.sublist(start, max(start, 120))));
       };
       final d = await h.manager.addUrl(urlA);
       await d.start();

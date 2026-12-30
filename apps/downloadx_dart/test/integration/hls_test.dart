@@ -187,13 +187,33 @@ https://cdn.example.com/seg-000005.ts
 
   test('resume skips already-downloaded segment files', () async {
     final h = await Harness.create();
-    _routeMedia(h.io, 'https://example.com/media.m3u8');
+    const url = 'https://example.com/media.m3u8';
+    _routeMedia(h.io, url);
     _routeSegments(h.io, 3);
 
-    final dl = await h.manager.addUrl('https://example.com/media.m3u8');
-    // Pre-place segment 0 as if a previous run downloaded it.
-    await h.io.mkdir('/cache/${dl.id}-hls');
-    await h.io.writeFile('/cache/${dl.id}-hls/seg-000000.ts', _segBody);
+    // Leave behind what an interrupted run would: segment 0 on disk and a meta
+    // that records it as completed. The file alone could be a partial one.
+    final id = (await h.manager.addUrl(url)).id;
+    final meta = createEmptyMeta(id: id, url: url)
+      ..isHls = true
+      ..chunks = [
+        for (var i = 0; i < 3; i += 1)
+          ChunkSnapshot(
+            id: '$id-c$i',
+            offset: 0,
+            length: i == 0 ? _segBody.length : unknownSizeLength,
+            downloadedBytes: i == 0 ? _segBody.length : 0,
+            status: i == 0 ? ChunkStatus.completed : ChunkStatus.pending,
+            quality: ChunkQuality.good,
+            retries: 0,
+            isSegment: true,
+            targetFilePath: '/cache/$id-hls/seg-00000$i.ts',
+            uri: 'https://cdn.example.com/seg-00000${i + 1}.ts',
+          ),
+      ];
+    await persistMeta(h.io, MetaLocator(dir: '/cache', id: id), meta);
+    await h.io.writeFile('/cache/$id-hls/seg-000000.ts', _segBody);
+    final dl = (await Harness.create(io: h.io)).manager.getDownload(id)!;
 
     await dl.start();
 

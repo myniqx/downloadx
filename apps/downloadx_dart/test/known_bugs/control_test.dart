@@ -234,5 +234,65 @@ void main() {
       if (d.state != DownloadState.completed) await d.start();
       expect(d.state, DownloadState.completed);
     });
+
+    test('CTL-15 stall restarts do not use up the retry budget', () async {
+      final body = deterministicBytes(300);
+      final io = MockIo();
+      final h = await Harness.create(io: io, maxRetries: 0);
+      final d = await h.manager.addUrl(urlA);
+      io.fetcher.route(urlA, MockRoute(body: body));
+      // Every response delivers 100 bytes, then goes silent.
+      io.fetchHook = (url, init, proceed) async {
+        final start = rangeStart(init);
+        final stream = StreamController<List<int>>();
+        stream.add(body.sublist(start, start + 100));
+        if (start + 100 >= body.length) unawaited(stream.close());
+        return CustomResponse(await proceed(), body: stream.stream);
+      };
+      final chunk = Chunk(ChunkParams(
+        id: 'c0',
+        downloadId: 'd',
+        url: urlA,
+        targetFilePath: '/downloads/f.part',
+        offset: 0,
+        length: body.length,
+        initialDownloadedBytes: 0,
+        acceptsRanges: true,
+        global: d,
+        emitter: EventEmitter(),
+        medianSpeedRef: () => 0,
+      ));
+      final run = chunk.run();
+      for (final bytes in [100, 200]) {
+        await waitFor(() => chunk.downloadedBytes == bytes, '$bytes bytes');
+        chunk.restart('stalled');
+      }
+      expect(await settlesWithin(run, 1000), isTrue);
+      expect(chunk.status, ChunkStatus.completed);
+      expect(io.files['/downloads/f.part'], body);
+    });
+
+    test('CTL-16 the full body sent instead of a range is released', () async {
+      final h = await Harness.create();
+      final body = deterministicBytes(400);
+      h.io.fetcher.route(urlA, MockRoute(body: body));
+      var ignored = 0;
+      var released = 0;
+      h.io.fetchHook = (url, init, proceed) async {
+        final res = await proceed();
+        if (init?.method != 'GET' || init?.headers?['Range'] == null) {
+          return res;
+        }
+        ignored += 1;
+        final stream = StreamController<List<int>>(onCancel: () => released += 1);
+        return CustomResponse(res, status: 200, body: stream.stream);
+      };
+      final d = await h.manager.addUrl(urlA);
+      await d.start();
+      expect(d.state, DownloadState.completed);
+      expect(h.io.files[d.targetFilePath], body);
+      expect(ignored, greaterThan(0));
+      expect(released, ignored);
+    });
   });
 }

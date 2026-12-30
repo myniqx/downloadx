@@ -148,5 +148,15 @@ void main() {
       await d.start();
       expect(d.getChunkSnapshots().length, greaterThan(1));
     });
+
+    test('CFG-14 the error log entry names the real cause', () async {
+      final h = await Harness.create(maxRetries: 0);
+      h.io.fetcher.route(
+          urlA, MockRoute(body: deterministicBytes(100), failTimes: 99));
+      final d = await h.manager.addUrl(urlA);
+      await d.start();
+      final entry = d.logs.firstWhere((e) => e.code == 'download.error');
+      expect(entry.params?['message'], contains('503'));
+    });
   });
 }

@@ -1,7 +1,8 @@
-import 'dart:async';
-
 import '../config.dart';
+import '../files.dart';
 import '../io.dart';
+import '../request.dart';
+import '../retry.dart';
 import '../types.dart';
 import 'parser.dart';
 import 'types.dart';
@@ -25,6 +26,47 @@ class HlsMultiStreamResult {
   HlsMultiStreamResult({required this.streams});
 }
 
+/// One file to download for the final output: a segment or an init section.
+class HlsPart {
+  /// Absolute URI of the part.
+  final String uri;
+
+  /// Byte range within [uri], or null for the full resource.
+  final HlsByteRange? byteRange;
+
+  /// Playback duration in seconds; 0 for init sections.
+  final double durationSec;
+
+  /// Creates an [HlsPart].
+  const HlsPart(
+      {required this.uri, required this.byteRange, required this.durationSec});
+}
+
+/// Lists the parts in output order, inserting each new `#EXT-X-MAP` section.
+List<HlsPart> planParts(HlsMediaPlaylist playlist) {
+  final parts = <HlsPart>[];
+  (String, int?, int?)? currentMap;
+  for (final segment in playlist.segments) {
+    final map = segment.map;
+    final mapKey = map == null
+        ? null
+        : (map.uri, map.byteRange?.offset, map.byteRange?.length);
+    if (map != null && mapKey != currentMap) {
+      parts.add(
+          HlsPart(uri: map.uri, byteRange: map.byteRange, durationSec: 0));
+    }
+    currentMap = mapKey;
+    parts.add(HlsPart(
+      uri: segment.uri,
+      byteRange: segment.byteRange,
+      durationSec: segment.durationSec,
+    ));
+  }
+  return parts;
+}
+
+final _segmentFile = RegExp(r'^seg-\d+\.ts$');
+
 /// HLS playlist resolver + segment concatenator. Downloading is no longer the
 /// session's job — each segment is downloaded as an `isSegment` Chunk by the
 /// owning Download. The session only resolves playlists, registers child
@@ -37,8 +79,12 @@ class HlsSession {
   /// Manager context providing I/O, config, and the ability to register streams.
   final DlxContext context;
 
-  /// Creates an [HlsSession].
-  HlsSession({required this.id, required this.context});
+  /// Request settings; a Download passes its own overrides.
+  final DownloadConfig config;
+
+  /// Creates an [HlsSession]. [config] defaults to [context].
+  HlsSession({required this.id, required this.context, DownloadConfig? config})
+      : config = config ?? context;
 
   // ---- playlist resolution -------------------------------------------------
 
@@ -46,16 +92,13 @@ class HlsSession {
   /// - media playlist → [HlsMediaResolution]
   /// - master with >1 stream → [HlsMultiStreamResult]
   /// - master with 1 stream → resolves that stream's media playlist
-  /// Throws on live streams (no #EXT-X-ENDLIST).
-  Future<Object> resolve(String url) async {
-    final text = await _fetchText(url);
-    final result = parsePlaylist(text, url);
+  /// Throws on live (no #EXT-X-ENDLIST) and on encrypted streams.
+  Future<Object> resolve(String url, {CancelToken? signal}) async {
+    final master = await _fetchPlaylist(url, url, signal);
+    final result = parsePlaylist(master.text, master.url);
 
     if (result is HlsMediaResult) {
-      if (result.playlist.isLive) {
-        throw Exception('Live HLS streams are not supported');
-      }
-      return HlsMediaResolution(result.playlist);
+      return HlsMediaResolution(_assertSupported(result.playlist));
     }
 
     final streams = (result as HlsMasterResult).playlist.streams;
@@ -64,42 +107,49 @@ class HlsSession {
     if (streams.length > 1) return HlsMultiStreamResult(streams: streams);
 
     // Single stream — resolve directly.
-    final mediaText = await _fetchText(streams[0].uri);
-    final mediaResult = parsePlaylist(mediaText, streams[0].uri);
+    final media = await _fetchPlaylist(streams[0].uri, url, signal);
+    final mediaResult = parsePlaylist(media.text, media.url);
     if (mediaResult is! HlsMediaResult) {
       throw Exception('Expected media playlist, got another master playlist');
     }
-    if (mediaResult.playlist.isLive) {
-      throw Exception('Live HLS streams are not supported');
-    }
-    return HlsMediaResolution(mediaResult.playlist);
+    return HlsMediaResolution(_assertSupported(mediaResult.playlist));
   }
 
   /// Register each stream of a multi-stream master as a separate idle download.
+  /// [headers] were configured for [sourceUrl] and are passed on to the
+  /// children; credentials only when they stay on the same host.
   Future<void> registerStreams(
     List<HlsStream> streams,
     String baseFilename,
-    String outputPath,
-  ) async {
-    final dotIndex = baseFilename.lastIndexOf('.');
-    final ext = dotIndex >= 0 ? baseFilename.substring(dotIndex) : '.ts';
-    final stem = dotIndex >= 0 ? baseFilename.substring(0, dotIndex) : baseFilename;
-    final dir = _dirname(outputPath);
+    String outputPath, {
+    String? sourceUrl,
+    Map<String, String>? headers,
+  }) async {
+    final (:stem, :ext) = splitExtension(baseFilename);
+    final dir = dirname(outputPath);
 
     for (var i = 0; i < streams.length; i++) {
       final stream = streams[i];
+      final resolution = stream.resolution;
       final String qualifier;
-      if (stream.resolution != null) {
-        qualifier = stream.resolution!;
+      // Comes from the server and ends up in a filename, so check its shape.
+      if (resolution != null && RegExp(r'^\d+x\d+$').hasMatch(resolution)) {
+        qualifier = resolution;
       } else if (stream.bandwidth > 0) {
         qualifier = '${(stream.bandwidth / 1000).round()}kbps';
       } else {
         qualifier = 'stream-${i + 1}';
       }
-      final filename = '$stem $qualifier$ext';
       await context.addUrl(
         stream.uri,
-        DownloadOptions(filename: filename, targetPath: dir, autoStart: false),
+        DownloadOptions(
+          filename: '$stem $qualifier${ext.isEmpty ? '.ts' : ext}',
+          targetPath: dir,
+          autoStart: false,
+          headers: headers == null || sourceUrl == null
+              ? null
+              : headersFor(stream.uri, sourceUrl, headers),
+        ),
       );
     }
   }
@@ -121,43 +171,81 @@ class HlsSession {
       await io.concatSegments!(segments, output);
       return;
     }
-    // Binary concat fallback: read each segment and append to output.
-    final parts = <List<int>>[];
-    for (final seg in segments) {
-      parts.add(await io.readFile(seg));
+    // Binary concat fallback: one segment in memory at a time.
+    await io.writeFile(output, const []);
+    var offset = 0;
+    for (final segment in segments) {
+      final bytes = await io.readFile(segment);
+      if (bytes.isNotEmpty) await io.writeChunk(output, offset, bytes);
+      offset += bytes.length;
     }
-    final merged = parts.fold<List<int>>([], (acc, p) => acc..addAll(p));
-    await io.writeFile(output, merged);
   }
 
   // ---- helpers -------------------------------------------------------------
 
-  Future<String> _fetchText(String url) async {
-    final res = await context.io.fetch(
-      url,
-      FetchInit(headers: {
-        'Accept': 'application/vnd.apple.mpegurl, application/x-mpegurl, */*',
-      }),
+  /// Returns the playlist with its post-redirect URL, the base for its URIs.
+  Future<({String text, String url})> _fetchPlaylist(
+      String url, String origin, CancelToken? signal) {
+    final headers = {
+      'Accept': 'application/vnd.apple.mpegurl, application/x-mpegurl, */*',
+      ...headersFor(url, origin, config.headers),
+    };
+    return withRetry(
+      (_) => withTimeout(
+        (token, touch) async {
+          final res = await abortable(
+            config.io.fetch(url, FetchInit(headers: headers, signal: token)),
+            token,
+            onLate: releaseBody,
+          );
+          if (!res.ok) {
+            releaseBody(res);
+            throw HttpStatusError.from(
+                res, 'Failed to fetch playlist: HTTP ${res.status} $url');
+          }
+          touch();
+          final finalUrl = res.url;
+          return (
+            text: await res.text(),
+            url: finalUrl == null || finalUrl.isEmpty ? url : finalUrl,
+          );
+        },
+        signal: signal,
+        timeoutMs: config.requestTimeout,
+      ),
+      RetryOptions(
+        maxRetries: config.maxRetries,
+        retryDelay: config.retryDelay,
+        retryBackoff: config.retryBackoff,
+        signal: signal,
+      ),
     );
-    if (!res.ok) {
-      throw Exception('Failed to fetch playlist: HTTP ${res.status} $url');
-    }
-    return res.text();
   }
 
-  /// Deletes all segment files written to [segDir] by this session.
+  /// Best-effort removal of all segment files in [segDir]; gaps in the
+  /// numbering are fine.
   Future<void> cleanup(String segDir) async {
     final io = context.io;
-    for (var i = 0; ; i++) {
-      final p = io.joinPath([segDir, 'seg-${i.toString().padLeft(6, '0')}.ts']);
-      if (!await io.exists(p)) break;
-      await io.unlink(p).catchError((_) {});
+    List<String> names;
+    try {
+      names = await io.listDir(segDir);
+    } catch (_) {
+      return;
+    }
+    for (final name in names) {
+      if (_segmentFile.hasMatch(name)) {
+        await safeUnlink(io, io.joinPath([segDir, name]));
+      }
     }
   }
+}
 
-  static String _dirname(String path) {
-    final idx = path.lastIndexOf('/');
-    if (idx <= 0) return '/';
-    return path.substring(0, idx);
+HlsMediaPlaylist _assertSupported(HlsMediaPlaylist playlist) {
+  if (playlist.isLive) throw Exception('Live HLS streams are not supported');
+  // Saving ciphertext as a finished video would be worse than failing.
+  final encryption = playlist.encryption;
+  if (encryption != null) {
+    throw Exception('Encrypted HLS streams are not supported ($encryption)');
   }
+  return playlist;
 }

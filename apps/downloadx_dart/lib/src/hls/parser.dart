@@ -5,7 +5,7 @@ import 'types.dart';
 // ---------------------------------------------------------------------------
 
 String _resolveUrl(String base, String ref) {
-  if (ref.startsWith('http://') || ref.startsWith('https://')) return ref;
+  if (RegExp(r'^https?://', caseSensitive: false).hasMatch(ref)) return ref;
   return Uri.parse(base).resolve(ref).toString();
 }
 
@@ -21,6 +21,15 @@ Map<String, String> _attrMap(String attrLine) {
     map[key] = val;
   }
   return map;
+}
+
+/// Parses `<length>[@<offset>]`; without an offset the range starts at [next].
+HlsByteRange _parseByteRange(String value, int next) {
+  final parts = value.split('@');
+  return HlsByteRange(
+    length: int.tryParse(parts[0].trim()) ?? 0,
+    offset: parts.length > 1 ? (int.tryParse(parts[1].trim()) ?? next) : next,
+  );
 }
 
 bool _isMasterPlaylist(String text) => text.contains('#EXT-X-STREAM-INF');
@@ -70,9 +79,13 @@ HlsMediaPlaylist parseMediaPlaylist(String text, String baseUrl) {
   var targetDuration = 0;
   var totalDurationSec = 0.0;
   var isLive = true;
-  var pendingDuration = 0.0;
+
+  // Null until an #EXTINF was seen; 0 is a valid duration.
+  double? pendingDuration;
   HlsByteRange? pendingByteRange;
   var byteRangeOffset = 0;
+  HlsInitSection? map;
+  String? encryption;
 
   for (final raw in lines) {
     final line = raw.trim();
@@ -96,26 +109,44 @@ HlsMediaPlaylist parseMediaPlaylist(String text, String baseUrl) {
     }
 
     if (line.startsWith('#EXT-X-BYTERANGE:')) {
-      final val = line.substring('#EXT-X-BYTERANGE:'.length);
-      final parts = val.split('@');
-      final length = int.tryParse(parts[0]) ?? 0;
-      final offset =
-          parts.length > 1 ? (int.tryParse(parts[1]) ?? byteRangeOffset) : byteRangeOffset;
-      pendingByteRange = HlsByteRange(offset: offset, length: length);
-      byteRangeOffset = offset + length;
+      final range = _parseByteRange(
+          line.substring('#EXT-X-BYTERANGE:'.length), byteRangeOffset);
+      pendingByteRange = range;
+      byteRangeOffset = range.offset + range.length;
+      continue;
+    }
+
+    if (line.startsWith('#EXT-X-MAP:')) {
+      final attrs = _attrMap(line.substring('#EXT-X-MAP:'.length));
+      final uri = attrs['URI'];
+      final range = attrs['BYTERANGE'];
+      map = uri == null
+          ? null
+          : HlsInitSection(
+              uri: _resolveUrl(baseUrl, uri),
+              byteRange: range == null ? null : _parseByteRange(range, 0),
+            );
+      continue;
+    }
+
+    if (line.startsWith('#EXT-X-KEY:')) {
+      final method =
+          _attrMap(line.substring('#EXT-X-KEY:'.length))['METHOD'] ?? 'NONE';
+      if (method != 'NONE') encryption ??= method;
       continue;
     }
 
     if (line.startsWith('#')) continue;
 
-    if (pendingDuration > 0) {
+    if (pendingDuration != null) {
       segments.add(HlsSegment(
         uri: _resolveUrl(baseUrl, line),
         durationSec: pendingDuration,
         byteRange: pendingByteRange,
+        map: map,
       ));
       totalDurationSec += pendingDuration;
-      pendingDuration = 0.0;
+      pendingDuration = null;
       pendingByteRange = null;
     }
   }
@@ -125,6 +156,7 @@ HlsMediaPlaylist parseMediaPlaylist(String text, String baseUrl) {
     totalDurationSec: totalDurationSec,
     targetDuration: targetDuration,
     isLive: isLive,
+    encryption: encryption,
   );
 }
 

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:downloadx/downloadx.dart';
@@ -5,6 +6,7 @@ import 'package:test/test.dart';
 
 import '../helpers/harness.dart';
 import '../helpers/mock_io.dart';
+import '../known_bugs/support.dart' show CustomResponse;
 
 const _url = 'https://h/file.bin';
 
@@ -81,14 +83,15 @@ void main() {
         () async {
       final body = deterministicBytes(400);
       final h = await Harness.create(maxRetries: 3);
-      // No range support; the first GET streams 100 bytes then breaks, the
+      // No range support; the first body GET streams 100 bytes then breaks, the
       // retry must restart the body from 0 (not splice at the partial offset).
+      // The very first GET is the probe checking for range support.
       h.io.fetcher.route(
         _url,
         MockRoute(
           body: body,
           acceptsRanges: false,
-          failStreamTimes: 1,
+          failStreamTimes: 2,
           failStreamAfterBytes: 100,
           streamChunkSize: 16,
         ),
@@ -110,9 +113,9 @@ void main() {
     test(
         'network idle timeout aborts and retries, then errors when budget runs out',
         () async {
-      // Stream emits the first 16 bytes then hangs. The idle timer must fire,
-      // abort the attempt (transient), and retry — exhausting the budget ends
-      // in `error`, not a hang.
+      // Stream emits the first 16 bytes then hangs, and later requests stay
+      // silent. The idle timer must fire, abort the attempt (transient), and
+      // retry — exhausting the budget ends in `error`, not a hang.
       final h = await Harness.create(maxRetries: 1, requestTimeout: 80);
       h.io.fetcher.route(
         _url,
@@ -123,6 +126,14 @@ void main() {
           streamChunkSize: 16,
         ),
       );
+
+      h.io.fetchHook = (url, init, proceed) async {
+        final res = await proceed();
+        final range = init?.headers?['Range'] ?? '';
+        return range.isEmpty || range.startsWith('bytes=0-')
+            ? res
+            : CustomResponse(res, body: StreamController<List<int>>().stream);
+      };
 
       var idleRetry = false;
       h.io; // ensure created

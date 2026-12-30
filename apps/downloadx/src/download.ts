@@ -280,11 +280,21 @@ export class Download implements GlobalConfig {
     this.cancelRequested = false;
     this.restartRequested = false;
     this._meta.errorMessage = null;
-    this.runAbort = new AbortController();
-    this.runningPromise = this.execute(this.runAbort.signal).finally(() => {
-      this.runningPromise = null;
+    const { signal } = (this.runAbort = new AbortController());
+    // Set before the run starts: its first events may already call pause().
+    let begin!: () => void;
+    const run = new Promise<void>((resolve, reject) => {
+      begin = () => {
+        this.execute(signal)
+          .finally(() => {
+            this.runningPromise = null;
+          })
+          .then(resolve, reject);
+      };
     });
-    return this.runningPromise;
+    this.runningPromise = run;
+    begin();
+    return run;
   }
 
   pause(): void {
