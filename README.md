@@ -1,17 +1,18 @@
 # downloadx
 
-An IDM-style, runtime-agnostic download manager for TypeScript — distributed
-as a library and a daemon-based CLI.
+An IDM-style download manager: as a library for TypeScript and Dart, a command
+line tool, a desktop app and a browser extension.
 
-This repository is a Bun monorepo. The TypeScript packages share an
-`apps/` layout; a Dart/Flutter port of the core lives alongside them.
+This repository holds the download engine in two languages and the programs
+built on it. Both engines have the same features and the same resume files.
 
-| Package                                                        | Path                  | Description                                                                                                                          |
-| -------------------------------------------------------------- | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| [`@downloadx/core`](./apps/downloadx/README.md)                | `apps/downloadx`      | The core library — parallel chunked downloads, dynamic splitting, resume across restarts, injected I/O so it runs in any runtime.    |
-| [`@downloadx/cli`](./apps/cli/README.md)                       | `apps/cli`            | A daemon-based CLI built on the library — keeps downloads running in the background, talks to the daemon over a Unix domain socket. |
-| [`downloadx` (Dart/Flutter)](./apps/downloadx_dart/README.md)  | `apps/downloadx_dart` | A faithful Dart port of the core for Flutter and Dart apps — same feature set, with a built-in `dart:io` backend so no I/O wiring is needed and a meta sidecar that's interchangeable with the TypeScript core. |
-| [`dlx` (Flutter UI)](./apps/dlx_ui/README.md)                  | `apps/dlx_ui`         | A cross-platform (Linux/Windows/Android) graphical download manager built on the Dart engine — live download list, global/per-download config, and a graphical "watch" with a segment bar and a live stacked speed chart. |
+| Project | Path | Description |
+| --- | --- | --- |
+| [`@downloadx/core`](./apps/downloadx/README.md) | `apps/downloadx` | The engine for TypeScript: parallel chunks, dynamic splitting, resume across restarts, HLS. I/O is injected, so it runs in any runtime. |
+| [`@downloadx/cli`](./apps/cli/README.md) | `apps/cli` | Command line. Downloads go on in the background after the terminal is closed. Made for people, scripts and agents. |
+| [`downloadx` (Dart)](./apps/downloadx_dart/README.md) | `apps/downloadx_dart` | The engine for Dart and Flutter, with a built-in `dart:io` backend. |
+| [`dlx`](./apps/dlx_ui/README.md) | `apps/dlx_ui` | Desktop app (Linux, Windows; also Android) on the Dart engine, with a window per download and an MCP server for agents. |
+| [Browser extension](./apps/dlx_extension/README.md) | `apps/dlx_extension` | Chrome extension that sends links and media to the running dlx app. |
 
 The TypeScript packages are published to npm:
 
@@ -22,9 +23,17 @@ The TypeScript packages are published to npm:
 
 ```bash
 bun install
+bun run build       # core first, the CLI uses its output
 bun run test        # vitest, both packages
 bun run typecheck   # tsc, both packages
-bun run build       # both packages
+```
+
+The Dart engine, the app and the extension have their own tools:
+
+```bash
+(cd apps/downloadx_dart && dart pub get && dart analyze && dart test)
+(cd apps/dlx_ui && flutter pub get && flutter analyze && flutter test)
+(cd apps/dlx_extension && npm test)
 ```
 
 Each package's README documents its own test layout and commands. See
