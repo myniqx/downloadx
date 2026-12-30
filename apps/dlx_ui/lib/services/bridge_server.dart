@@ -19,15 +19,18 @@ class WindowRequest {
   final AddRequest? prefill;
   final String? downloadId;
 
-  Map<String, Object?> toJson() =>
-      {'prefill': prefill?.toJson(), 'downloadId': downloadId};
+  Map<String, Object?> toJson() => {
+    'prefill': prefill?.toJson(),
+    'downloadId': downloadId,
+  };
 
   factory WindowRequest.fromJson(Map<String, dynamic> j) {
     final id = j['downloadId'] as String?;
     if (id != null) return WindowRequest.show(id);
     final prefill = j['prefill'] as Map<String, dynamic>?;
     return WindowRequest.add(
-        prefill == null ? null : AddRequest.fromJson(prefill));
+      prefill == null ? null : AddRequest.fromJson(prefill),
+    );
   }
 }
 
@@ -102,7 +105,10 @@ class BridgeServer {
           final key = request.uri.queryParameters['request'];
           final wanted = _requests.remove(key) ?? const WindowRequest.add();
           final session = _WindowSession(
-              await WebSocketTransformer.upgrade(request), _service, wanted);
+            await WebSocketTransformer.upgrade(request),
+            _service,
+            wanted,
+          );
           _windows.add(session);
           unawaited(session.done.whenComplete(() => _windows.remove(session)));
         case '/show' when _isOurs(request) && request.method == 'POST':
@@ -131,14 +137,14 @@ class BridgeServer {
   void _addExtension(WebSocket socket) {
     socket.pingInterval = const Duration(seconds: 20);
     _extensions.add(socket);
-    void leave() {
-      _extensions.remove(socket);
-    }
+    void leave() => _extensions.remove(socket);
 
     _send(socket, {'type': 'handshake', 'serverType': 'ui', ..._options()});
     _send(socket, _progress());
+    // One at a time, so downloads are added in the order they were sent.
+    var queue = Future<void>.value();
     socket.listen(
-      (data) => _onExtensionMessage(socket, data),
+      (data) => queue = queue.then((_) => _onExtensionMessage(socket, data)),
       onDone: leave,
       onError: (_) => leave(),
       cancelOnError: true,
@@ -146,29 +152,29 @@ class BridgeServer {
   }
 
   Map<String, Object?> _options() => {
-        'options': {
-          'fileExtensions': _service.settings.fileTypes,
-          'browseMonitor': _service.settings.browserMonitor,
-        },
-      };
+    'options': {
+      'fileExtensions': _service.settings.fileTypes,
+      'browseMonitor': _service.settings.browserMonitor,
+    },
+  };
 
   Map<String, Object?> _progress() => {
-        'type': 'progress',
-        'downloads': [
-          for (final item in _service.items)
-            {
-              'id': item.id,
-              'url': item.info.url,
-              'filename': item.info.filename,
-              'state': item.info.phase.name,
-              'percent': switch (item.info.progress) {
-                final p? => p * 100,
-                null => null,
-              },
-              'speed': item.info.speed,
-            },
-        ],
-      };
+    'type': 'progress',
+    'downloads': [
+      for (final item in _service.items)
+        {
+          'id': item.id,
+          'url': item.info.url,
+          'filename': item.info.filename,
+          'state': item.info.phase.name,
+          'percent': switch (item.info.progress) {
+            final p? => p * 100,
+            null => null,
+          },
+          'speed': item.info.speed,
+        },
+    ],
+  };
 
   Future<void> _onExtensionMessage(WebSocket socket, Object? data) async {
     String? url;
@@ -188,7 +194,11 @@ class BridgeServer {
           _send(socket, _progress());
       }
     } catch (err) {
-      _send(socket, {'type': 'error', 'url': url, 'message': describeError(err)});
+      _send(socket, {
+        'type': 'error',
+        'url': url,
+        'message': describeError(err),
+      });
     }
   }
 
@@ -258,8 +268,12 @@ class _WindowSession {
       'settings': _settings(),
     });
     if (request.downloadId case final id?) _follow(id);
-    _socket.listen(_onMessage,
-        onDone: _close, onError: (_) => _close(), cancelOnError: true);
+    _socket.listen(
+      _onMessage,
+      onDone: _close,
+      onError: (_) => _close(),
+      cancelOnError: true,
+    );
   }
 
   final WebSocket _socket;
@@ -305,7 +319,9 @@ class _WindowSession {
     final reply = <String, Object?>{'type': 'reply', 'call': msg['call']};
     try {
       reply['result'] = await _run(
-          msg['method'] as String, msg['args'] as Map<String, dynamic>);
+        msg['method'] as String,
+        msg['args'] as Map<String, dynamic>,
+      );
     } catch (err) {
       reply['error'] = describeError(err);
     }

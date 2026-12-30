@@ -12,7 +12,9 @@ import 'ui/widgets/download_view.dart';
 /// Entry point of a process that only shows one download window. The download
 /// runs in the main process; this one can be closed at any time.
 Future<void> runDownloadWindow(
-    WindowTicket ticket, void Function() close) async {
+  WindowTicket ticket,
+  void Function() close,
+) async {
   final window = DesktopWindow(
     title: 'New download',
     size: const Size(480, 560),
@@ -20,24 +22,31 @@ Future<void> runDownloadWindow(
   );
   try {
     final client = await BridgeClient.connect(
-        port: ticket.port, token: ticket.token, request: ticket.request);
-    runApp(DownloadWindowApp(
-      client: client,
-      onClose: close,
-      onTitle: (title) => window.title = title,
-    ));
+      port: ticket.port,
+      token: ticket.token,
+      request: ticket.request,
+    );
+    runApp(
+      DownloadWindowApp(
+        client: client,
+        onClose: close,
+        onTitle: (title) => window.title = title,
+      ),
+    );
   } catch (err) {
-    runApp(MaterialApp(
-      theme: lightTheme,
-      darkTheme: darkTheme,
-      home: Scaffold(
-        body: EmptyState(
-          icon: Icons.link_off,
-          title: "This window couldn't reach dlx",
-          hint: describeError(err),
+    runApp(
+      MaterialApp(
+        theme: lightTheme,
+        darkTheme: darkTheme,
+        home: Scaffold(
+          body: EmptyState(
+            icon: Icons.link_off,
+            title: "This window couldn't reach dlx",
+            hint: describeError(err),
+          ),
         ),
       ),
-    ));
+    );
   }
 }
 
@@ -66,29 +75,37 @@ class _DownloadWindowAppState extends State<DownloadWindowApp> {
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
-        listenable: _client,
-        builder: (context, _) => MaterialApp(
-          debugShowCheckedModeBanner: false,
-          theme: lightTheme,
-          darkTheme: darkTheme,
-          themeMode: themeModeOf(_client.settings),
-          home: Builder(
-            builder: (context) => Scaffold(
-              backgroundColor: context.colors.panel,
-              body: _body(context),
-            ),
-          ),
+    listenable: _client,
+    builder: (context, _) => MaterialApp(
+      debugShowCheckedModeBanner: false,
+      theme: lightTheme,
+      darkTheme: darkTheme,
+      themeMode: themeModeOf(_client.settings),
+      home: Builder(
+        builder: (context) => Scaffold(
+          backgroundColor: context.colors.panel,
+          body: _body(context),
         ),
-      );
+      ),
+    ),
+  );
 
   Widget _body(BuildContext context) {
     final item = _client.item;
     if (!_client.connected) {
-      return _ended(context, Icons.link_off, 'dlx was closed',
-          'Start it again to continue your downloads.');
+      return _ended(
+        context,
+        Icons.link_off,
+        'dlx was closed',
+        'Start it again to continue your downloads.',
+      );
     }
     if (_client.removed) {
-      return _ended(context, Icons.playlist_remove, 'This download was removed');
+      return _ended(
+        context,
+        Icons.playlist_remove,
+        'This download was removed',
+      );
     }
     if (item == null) {
       return AddDownloadForm(
@@ -106,10 +123,14 @@ class _DownloadWindowAppState extends State<DownloadWindowApp> {
           Container(
             width: double.infinity,
             color: context.colors.raised,
-            padding:
-                const EdgeInsets.symmetric(horizontal: Gap.l, vertical: Gap.s),
-            child: const Text('This address was already in your list.',
-                style: TextSizes.small),
+            padding: const EdgeInsets.symmetric(
+              horizontal: Gap.l,
+              vertical: Gap.s,
+            ),
+            child: const Text(
+              'This address was already in your list.',
+              style: TextSizes.small,
+            ),
           ),
         Expanded(
           child: ListenableBuilder(
@@ -119,7 +140,10 @@ class _DownloadWindowAppState extends State<DownloadWindowApp> {
               return child!;
             },
             child: DownloadView(
-                item: item, api: _client, onRemoved: widget.onClose),
+              item: item,
+              api: _client,
+              onRemoved: widget.onClose,
+            ),
           ),
         ),
       ],
@@ -132,16 +156,23 @@ class _DownloadWindowAppState extends State<DownloadWindowApp> {
     widget.onTitle?.call(title);
   }
 
-  Widget _ended(BuildContext context, IconData icon, String title,
-          [String? hint]) =>
-      Column(
-        children: [
-          Expanded(child: EmptyState(icon: icon, title: title, hint: hint)),
-          Padding(
-            padding: const EdgeInsets.all(Gap.l),
-            child: FilledButton(
-                onPressed: widget.onClose, child: const Text('Close')),
-          ),
-        ],
-      );
+  Widget _ended(
+    BuildContext context,
+    IconData icon,
+    String title, [
+    String? hint,
+  ]) => Column(
+    children: [
+      Expanded(
+        child: EmptyState(icon: icon, title: title, hint: hint),
+      ),
+      Padding(
+        padding: const EdgeInsets.all(Gap.l),
+        child: FilledButton(
+          onPressed: widget.onClose,
+          child: const Text('Close'),
+        ),
+      ),
+    ],
+  );
 }

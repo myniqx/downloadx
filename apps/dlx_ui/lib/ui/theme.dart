@@ -64,21 +64,23 @@ class DlxColors extends ThemeExtension<DlxColors> {
   );
 
   Color phase(Phase p) => switch (p) {
-        Phase.completed => good,
-        Phase.connecting || Phase.downloading => accent,
-        Phase.paused => warn,
-        Phase.failed => bad,
-        Phase.idle || Phase.queued || Phase.cancelled => faint,
-      };
+    Phase.completed => good,
+    Phase.connecting || Phase.downloading => accent,
+    Phase.paused => warn,
+    Phase.failed => bad,
+    Phase.idle || Phase.queued || Phase.cancelled => faint,
+  };
 
   /// Told apart by hue and lightness; charts stack at most a few at a time.
-  Color series(int i) => [accent, good, warn, const Color(0xFFB48CF2), bad][i % 5];
+  Color series(int i) =>
+      [accent, good, warn, const Color(0xFFB48CF2), bad][i % 5];
 
   @override
   DlxColors copyWith() => this;
 
   @override
-  DlxColors lerp(DlxColors? other, double t) => t < 0.5 || other == null ? this : other;
+  DlxColors lerp(DlxColors? other, double t) =>
+      t < 0.5 || other == null ? this : other;
 }
 
 extension DlxTheme on BuildContext {
@@ -96,13 +98,24 @@ abstract final class Gap {
 const double cornerRadius = 10;
 
 abstract final class TextSizes {
-  static const title = TextStyle(fontSize: 18, fontWeight: FontWeight.w600, height: 1.3);
-  static const heading = TextStyle(fontSize: 14, fontWeight: FontWeight.w600, height: 1.35);
-  static const body = TextStyle(fontSize: 13.5, height: 1.4);
-  static const small = TextStyle(fontSize: 12, height: 1.35);
+  static const title = TextStyle(
+    letterSpacing: 0,
+    fontSize: 18,
+    fontWeight: FontWeight.w600,
+    height: 1.3,
+  );
+  static const heading = TextStyle(
+    letterSpacing: 0,
+    fontSize: 14,
+    fontWeight: FontWeight.w600,
+    height: 1.35,
+  );
+  static const body = TextStyle(letterSpacing: 0, fontSize: 13.5, height: 1.4);
+  static const small = TextStyle(letterSpacing: 0, fontSize: 12, height: 1.35);
 
   /// Digits of equal width, so changing numbers don't jitter.
   static const number = TextStyle(
+    letterSpacing: 0,
     fontSize: 13,
     height: 1.35,
     fontFeatures: [FontFeature.tabularFigures()],
@@ -110,17 +123,18 @@ abstract final class TextSizes {
 }
 
 ThemeMode themeModeOf(Settings s) => switch (s.themeMode) {
-      AppThemeMode.system => ThemeMode.system,
-      AppThemeMode.light => ThemeMode.light,
-      AppThemeMode.dark => ThemeMode.dark,
-    };
+  AppThemeMode.system => ThemeMode.system,
+  AppThemeMode.light => ThemeMode.light,
+  AppThemeMode.dark => ThemeMode.dark,
+};
 
 final lightTheme = _theme(Brightness.light, DlxColors.light);
 final darkTheme = _theme(Brightness.dark, DlxColors.dark);
 
 ThemeData _theme(Brightness brightness, DlxColors c) {
   final shape = RoundedRectangleBorder(borderRadius: BorderRadius.circular(8));
-  OutlineInputBorder border(Color color, [double width = 1]) => OutlineInputBorder(
+  OutlineInputBorder border(Color color, [double width = 1]) =>
+      OutlineInputBorder(
         borderRadius: BorderRadius.circular(8),
         borderSide: BorderSide(color: color, width: width),
       );
@@ -128,11 +142,13 @@ ThemeData _theme(Brightness brightness, DlxColors c) {
     shape: WidgetStatePropertyAll(shape),
     minimumSize: const WidgetStatePropertyAll(Size(0, 36)),
     padding: const WidgetStatePropertyAll(EdgeInsets.symmetric(horizontal: 14)),
-    textStyle: const WidgetStatePropertyAll(TextStyle(
-      fontFamily: 'Inter',
-      fontSize: 13.5,
-      fontWeight: FontWeight.w600,
-    )),
+    textStyle: const WidgetStatePropertyAll(
+      TextStyle(
+        fontFamily: 'Inter',
+        fontSize: 13.5,
+        fontWeight: FontWeight.w600,
+      ),
+    ),
   );
   return ThemeData(
     brightness: brightness,
@@ -152,10 +168,14 @@ ThemeData _theme(Brightness brightness, DlxColors c) {
     ),
     scaffoldBackgroundColor: c.background,
     dividerTheme: DividerThemeData(color: c.line, space: 1, thickness: 1),
-    textTheme: Typography.material2021()
-        .englishLike
+    textTheme: Typography.material2021().englishLike
         .apply(fontFamily: 'Inter', bodyColor: c.text, displayColor: c.text)
-        .copyWith(bodyMedium: TextSizes.body.copyWith(color: c.text, fontFamily: 'Inter')),
+        .copyWith(
+          bodyMedium: TextSizes.body.copyWith(
+            color: c.text,
+            fontFamily: 'Inter',
+          ),
+        ),
     filledButtonTheme: FilledButtonThemeData(style: buttonStyle),
     outlinedButtonTheme: OutlinedButtonThemeData(
       style: buttonStyle.copyWith(
@@ -163,12 +183,33 @@ ThemeData _theme(Brightness brightness, DlxColors c) {
         side: WidgetStatePropertyAll(BorderSide(color: c.line)),
       ),
     ),
-    textButtonTheme: TextButtonThemeData(style: buttonStyle),
+    // Without a border the usual padding looks like a wrong indent.
+    textButtonTheme: TextButtonThemeData(
+      style: buttonStyle.copyWith(
+        padding: const WidgetStatePropertyAll(
+          EdgeInsets.symmetric(horizontal: 4),
+        ),
+      ),
+    ),
+    switchTheme: SwitchThemeData(
+      thumbColor: WidgetStateProperty.resolveWith(
+        (states) =>
+            states.contains(WidgetState.selected) ? c.onAccent : c.muted,
+      ),
+      trackColor: WidgetStateProperty.resolveWith(
+        (states) =>
+            states.contains(WidgetState.selected) ? c.accent : c.background,
+      ),
+      trackOutlineColor: WidgetStateProperty.resolveWith(
+        (states) => states.contains(WidgetState.selected) ? c.accent : c.line,
+      ),
+    ),
     iconButtonTheme: IconButtonThemeData(
       style: ButtonStyle(
         iconSize: const WidgetStatePropertyAll(19),
-        foregroundColor: WidgetStateProperty.resolveWith((states) =>
-            states.contains(WidgetState.disabled) ? c.line : c.muted),
+        foregroundColor: WidgetStateProperty.resolveWith(
+          (states) => states.contains(WidgetState.disabled) ? c.line : c.muted,
+        ),
         shape: WidgetStatePropertyAll(shape),
       ),
     ),
@@ -192,7 +233,10 @@ ThemeData _theme(Brightness brightness, DlxColors c) {
         borderRadius: BorderRadius.circular(14),
         side: BorderSide(color: c.line),
       ),
-      titleTextStyle: TextSizes.title.copyWith(color: c.text, fontFamily: 'Inter'),
+      titleTextStyle: TextSizes.title.copyWith(
+        color: c.text,
+        fontFamily: 'Inter',
+      ),
     ),
     popupMenuTheme: PopupMenuThemeData(
       color: c.raised,
@@ -201,14 +245,23 @@ ThemeData _theme(Brightness brightness, DlxColors c) {
     ),
     tooltipTheme: TooltipThemeData(
       waitDuration: const Duration(milliseconds: 400),
-      decoration: BoxDecoration(color: c.text, borderRadius: BorderRadius.circular(6)),
-      textStyle: TextSizes.small.copyWith(color: c.background, fontFamily: 'Inter'),
+      decoration: BoxDecoration(
+        color: c.text,
+        borderRadius: BorderRadius.circular(6),
+      ),
+      textStyle: TextSizes.small.copyWith(
+        color: c.background,
+        fontFamily: 'Inter',
+      ),
     ),
     snackBarTheme: SnackBarThemeData(
       behavior: SnackBarBehavior.floating,
       width: 420,
       backgroundColor: c.raised,
-      contentTextStyle: TextSizes.body.copyWith(color: c.text, fontFamily: 'Inter'),
+      contentTextStyle: TextSizes.body.copyWith(
+        color: c.text,
+        fontFamily: 'Inter',
+      ),
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(8),
         side: BorderSide(color: c.line),

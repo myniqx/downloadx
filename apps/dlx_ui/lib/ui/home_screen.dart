@@ -27,12 +27,12 @@ enum _Filter {
   final IconData icon;
 
   bool matches(Phase p) => switch (this) {
-        all => true,
-        active => p.canPause,
-        paused => p == Phase.paused || p == Phase.idle || p == Phase.cancelled,
-        completed => p == Phase.completed,
-        failed => p == Phase.failed,
-      };
+    all => true,
+    active => p.canPause,
+    paused => p == Phase.paused || p == Phase.idle || p == Phase.cancelled,
+    completed => p == Phase.completed,
+    failed => p == Phase.failed,
+  };
 }
 
 /// The main window.
@@ -86,11 +86,15 @@ class _HomeScreenState extends State<HomeScreen> {
     super.dispose();
   }
 
-  void _add([AddRequest? prefill]) => showAddDialog(context, _service,
-      prefill: prefill, onAdded: (id) {
-        setState(() => _settings = false);
-        _open(id);
-      });
+  void _add([AddRequest? prefill]) => showAddDialog(
+    context,
+    _service,
+    prefill: prefill,
+    onAdded: (id) {
+      setState(() => _settings = false);
+      _open(id);
+    },
+  );
 
   void _open(String id) {
     if (MediaQuery.sizeOf(context).width >= 1000) {
@@ -140,8 +144,9 @@ class _HomeScreenState extends State<HomeScreen> {
             child: ListenableBuilder(
               listenable: _service,
               builder: (context, _) {
-                final selected =
-                    _selected == null ? null : _service.item(_selected!);
+                final selected = _selected == null
+                    ? null
+                    : _service.item(_selected!);
                 final content = _settings
                     ? SettingsScreen(
                         service: _service,
@@ -164,26 +169,31 @@ class _HomeScreenState extends State<HomeScreen> {
                         decoration: BoxDecoration(
                           color: context.colors.panel,
                           border: Border(
-                              left: BorderSide(color: context.colors.line)),
+                            left: BorderSide(color: context.colors.line),
+                          ),
                         ),
                         child: DownloadView(
                           item: selected,
                           api: _service,
-                          header: Row(children: [
-                            if (widget.onOpenWindow != null)
+                          header: Row(
+                            children: [
+                              if (widget.onOpenWindow != null)
+                                IconButton(
+                                  tooltip: 'Open in its own window',
+                                  icon: const Icon(
+                                    Icons.picture_in_picture_alt_outlined,
+                                  ),
+                                  onPressed: () =>
+                                      widget.onOpenWindow!(selected.id),
+                                ),
                               IconButton(
-                                tooltip: 'Open in its own window',
-                                icon: const Icon(
-                                    Icons.picture_in_picture_alt_outlined),
+                                tooltip: 'Close',
+                                icon: const Icon(Icons.close),
                                 onPressed: () =>
-                                    widget.onOpenWindow!(selected.id),
+                                    setState(() => _selected = null),
                               ),
-                            IconButton(
-                              tooltip: 'Close',
-                              icon: const Icon(Icons.close),
-                              onPressed: () => setState(() => _selected = null),
-                            ),
-                          ]),
+                            ],
+                          ),
                         ),
                       ),
                   ],
@@ -210,11 +220,13 @@ class _HomeScreenState extends State<HomeScreen> {
         children: [
           Padding(
             padding: const EdgeInsets.fromLTRB(Gap.s, Gap.xs, 0, Gap.l),
-            child: Row(children: [
-              Image.asset('assets/tray.png', width: 24, height: 24),
-              const SizedBox(width: Gap.s),
-              const Text('dlx', style: TextSizes.title),
-            ]),
+            child: Row(
+              children: [
+                Image.asset('assets/tray.png', width: 24, height: 24),
+                const SizedBox(width: Gap.s),
+                const Text('dlx', style: TextSizes.title),
+              ],
+            ),
           ),
           for (final f in _Filter.values)
             _NavItem(
@@ -242,9 +254,13 @@ class _HomeScreenState extends State<HomeScreen> {
                     labels: false,
                   ),
                   const SizedBox(height: Gap.s),
-                  Text(formatSpeed(_service.totalSpeed),
-                      style: TextSizes.number.copyWith(
-                          fontSize: 15, fontWeight: FontWeight.w600)),
+                  Text(
+                    formatSpeed(_service.totalSpeed),
+                    style: TextSizes.number.copyWith(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
                 ],
               ),
             ),
@@ -383,16 +399,21 @@ class _HomeScreenState extends State<HomeScreen> {
   Widget _empty(String query) {
     if (query.isNotEmpty) {
       return const EmptyState(
-          icon: Icons.search_off, title: 'Nothing matches your search');
+        icon: Icons.search_off,
+        title: 'Nothing matches your search',
+      );
     }
     if (_filter != _Filter.all) {
       return EmptyState(
-          icon: _filter.icon, title: 'No ${_filter.label.toLowerCase()} downloads');
+        icon: _filter.icon,
+        title: 'No ${_filter.label.toLowerCase()} downloads',
+      );
     }
     return const EmptyState(
       icon: Icons.download_outlined,
       title: 'No downloads yet',
-      hint: 'Press Ctrl+N to add an address, or right-click a link in your '
+      hint:
+          'Press Ctrl+N to add an address, or right-click a link in your '
           'browser and choose "Download with dlx".',
     );
   }
@@ -432,15 +453,22 @@ class _NavItem extends StatelessWidget {
                 Icon(icon, size: 18, color: selected ? colors.accent : color),
                 const SizedBox(width: Gap.m),
                 Expanded(
-                  child: Text(label,
-                      style: TextSizes.body.copyWith(
-                          color: color,
-                          fontWeight: selected ? FontWeight.w600 : null)),
+                  child: Text(
+                    label,
+                    style: TextSizes.body.copyWith(
+                      color: color,
+                      fontWeight: selected ? FontWeight.w600 : null,
+                    ),
+                  ),
                 ),
                 if ((count ?? 0) > 0)
-                  Text('$count',
-                      style: TextSizes.number
-                          .copyWith(fontSize: 12, color: colors.muted)),
+                  Text(
+                    '$count',
+                    style: TextSizes.number.copyWith(
+                      fontSize: 12,
+                      color: colors.muted,
+                    ),
+                  ),
               ],
             ),
           ),
@@ -467,20 +495,29 @@ class _SpeedLimitButton extends StatelessWidget {
       itemBuilder: (_) => [
         for (final v in {..._choices, limit}.toList()..sort())
           CheckedPopupMenuItem(
-              value: v, checked: v == limit, height: 38, child: Text(label(v))),
+            value: v,
+            checked: v == limit,
+            height: 38,
+            child: Text(label(v)),
+          ),
       ],
       child: Padding(
         padding: const EdgeInsets.all(Gap.s),
-        child: Row(children: [
-          Expanded(
-            child: Text(limit == 0 ? 'No speed limit' : 'Limit ${label(limit)}',
+        child: Row(
+          children: [
+            Expanded(
+              child: Text(
+                limit == 0 ? 'No speed limit' : 'Limit ${label(limit)}',
                 style: TextSizes.small.copyWith(
-                    color: limit == 0
-                        ? context.colors.muted
-                        : context.colors.warn)),
-          ),
-          Icon(Icons.expand_more, size: 16, color: context.colors.muted),
-        ]),
+                  color: limit == 0
+                      ? context.colors.muted
+                      : context.colors.warn,
+                ),
+              ),
+            ),
+            Icon(Icons.expand_more, size: 16, color: context.colors.muted),
+          ],
+        ),
       ),
     );
   }
@@ -532,9 +569,9 @@ class DownloadRow extends StatelessWidget {
     final done = phase == Phase.completed;
     final status = switch (phase) {
       Phase.downloading => [
-          formatSpeed(info.speed),
-          if (info.etaMs != null) '${formatDuration(info.etaMs!)} left',
-        ].join(' · '),
+        formatSpeed(info.speed),
+        if (info.etaMs != null) '${formatDuration(info.etaMs!)} left',
+      ].join(' · '),
       Phase.failed => info.error ?? phase.label,
       _ => phase.label,
     };
@@ -546,32 +583,46 @@ class DownloadRow extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Row(children: [
-                Expanded(
-                  child: Text(info.filename,
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      info.filename,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: TextSizes.body
-                          .copyWith(fontWeight: FontWeight.w600)),
-                ),
-                const SizedBox(width: Gap.m),
-                if (!done)
-                  Text(formatPercent(info.progress),
-                      style: TextSizes.number
-                          .copyWith(fontWeight: FontWeight.w600)),
-              ]),
+                      style: TextSizes.body.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: Gap.m),
+                  if (!done)
+                    Text(
+                      formatPercent(info.progress),
+                      style: TextSizes.number.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                ],
+              ),
               if (!done) ...[
                 const SizedBox(height: 7),
                 DownloadBar(info: info),
               ],
               const SizedBox(height: 6),
-              Row(children: [
-                Text(amountText(info),
-                    style: TextSizes.number
-                        .copyWith(fontSize: 12, color: colors.muted)),
-                const SizedBox(width: Gap.m),
-                Expanded(
-                  child: Text(status,
+              Row(
+                children: [
+                  Text(
+                    amountText(info),
+                    style: TextSizes.number.copyWith(
+                      fontSize: 12,
+                      color: colors.muted,
+                    ),
+                  ),
+                  const SizedBox(width: Gap.m),
+                  Expanded(
+                    child: Text(
+                      status,
                       maxLines: 1,
                       textAlign: TextAlign.end,
                       overflow: TextOverflow.ellipsis,
@@ -580,9 +631,11 @@ class DownloadRow extends StatelessWidget {
                         color: phase == Phase.downloading
                             ? colors.muted
                             : colors.phase(phase),
-                      )),
-                ),
-              ]),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
             ],
           ),
         ),

@@ -29,12 +29,16 @@ class BridgeClient extends ChangeNotifier implements DownloadsApi {
       path: '/window',
       queryParameters: {'request': ?request},
     );
-    final socket = await WebSocket.connect('$uri', headers: {
-      HttpHeaders.authorizationHeader: 'Bearer $token',
-    });
+    final socket = await WebSocket.connect(
+      '$uri',
+      headers: {HttpHeaders.authorizationHeader: 'Bearer $token'},
+    );
     final client = BridgeClient._(socket);
-    socket.listen(client._onMessage,
-        onDone: client._onClosed, onError: (_) => client._onClosed());
+    socket.listen(
+      client._onMessage,
+      onDone: client._onClosed,
+      onError: (_) => client._onClosed(),
+    );
     await client._ready.future;
     return client;
   }
@@ -56,7 +60,9 @@ class BridgeClient extends ChangeNotifier implements DownloadsApi {
     final msg = jsonDecode(data as String) as Map<String, dynamic>;
     switch (msg['type']) {
       case 'init':
-        request = WindowRequest.fromJson(msg['request'] as Map<String, dynamic>);
+        request = WindowRequest.fromJson(
+          msg['request'] as Map<String, dynamic>,
+        );
         settings = _readSettings(msg);
         _ready.complete();
       case 'settings':
@@ -85,9 +91,9 @@ class BridgeClient extends ChangeNotifier implements DownloadsApi {
   }
 
   static Settings _readSettings(Map<String, dynamic> msg) => Settings.fromJson(
-        msg['settings'] as Map<String, dynamic>,
-        fallback: const Settings(targetPath: '', mcpToken: ''),
-      );
+    msg['settings'] as Map<String, dynamic>,
+    fallback: const Settings(targetPath: '', mcpToken: ''),
+  );
 
   void _onClosed() {
     connected = false;
@@ -119,10 +125,10 @@ class BridgeClient extends ChangeNotifier implements DownloadsApi {
 
   @override
   Future<ProbeSummary> probe(String url, Map<String, String> headers) async =>
-      ProbeSummary.fromJson(await _call('probe', {
-        'url': url,
-        'headers': headers,
-      }) as Map<String, dynamic>);
+      ProbeSummary.fromJson(
+        await _call('probe', {'url': url, 'headers': headers})
+            as Map<String, dynamic>,
+      );
 
   @override
   Future<void> start(String id) => _call('start', {'id': id});
@@ -143,13 +149,13 @@ class BridgeClient extends ChangeNotifier implements DownloadsApi {
 
   @override
   Future<List<LogLine>> logs(String id) async => [
-        for (final l in await _call('logs', {'id': id}) as List)
-          (
-            timestamp: (l as Map)['timestamp'] as int,
-            level: DiagnosticLevel.values.byName(l['level'] as String),
-            message: l['message'] as String,
-          ),
-      ];
+    for (final l in await _call('logs', {'id': id}) as List)
+      (
+        timestamp: (l as Map)['timestamp'] as int,
+        level: DiagnosticLevel.values.byName(l['level'] as String),
+        message: l['message'] as String,
+      ),
+  ];
 
   @override
   Future<String> report(String id) async =>

@@ -32,14 +32,20 @@ class DemoIo extends DownloadxIo {
     return mb * 1024 * 1024;
   }
 
-  static String _buildDemoPlaylist(String baseUrl, int segmentCount, int segmentBytes) {
+  static String _buildDemoPlaylist(
+    String baseUrl,
+    int segmentCount,
+    int segmentBytes,
+  ) {
     final buf = StringBuffer()
       ..writeln('#EXTM3U')
       ..writeln('#EXT-X-VERSION:3')
       ..writeln('#EXT-X-TARGETDURATION:6');
     for (var i = 0; i < segmentCount; i++) {
       buf.writeln('#EXTINF:6.0,');
-      buf.writeln('${baseUrl.replaceFirst('.m3u8', '')}/seg$i.ts?size=$segmentBytes');
+      buf.writeln(
+        '${baseUrl.replaceFirst('.m3u8', '')}/seg$i.ts?size=$segmentBytes',
+      );
     }
     buf.writeln('#EXT-X-ENDLIST');
     return buf.toString();
@@ -63,7 +69,16 @@ class DemoIo extends DownloadxIo {
       final headers = MapFetchHeaders()
         ..set('content-type', 'video/mp2t')
         ..set('content-length', size.toString());
-      return _DemoResponse(200, 'OK', headers, url, init?.signal, size, baseDelayMs, _rng);
+      return _DemoResponse(
+        200,
+        'OK',
+        headers,
+        url,
+        init?.signal,
+        size,
+        baseDelayMs,
+        _rng,
+      );
     }
 
     final size = _sizeFor(url);
@@ -88,12 +103,29 @@ class DemoIo extends DownloadxIo {
       headers
         ..set('content-length', len.toString())
         ..set('content-range', 'bytes $start-$end/$size');
-      return _DemoResponse(206, 'Partial Content', headers, url, init?.signal, len,
-          baseDelayMs, _rng);
+      return _DemoResponse(
+        206,
+        'Partial Content',
+        headers,
+        url,
+        init?.signal,
+        len,
+        baseDelayMs,
+        _rng,
+      );
     }
 
     headers.set('content-length', size.toString());
-    return _DemoResponse(200, 'OK', headers, url, init?.signal, size, baseDelayMs, _rng);
+    return _DemoResponse(
+      200,
+      'OK',
+      headers,
+      url,
+      init?.signal,
+      size,
+      baseDelayMs,
+      _rng,
+    );
   }
 
   // ---- in-memory file system --------------------------------------------
@@ -124,7 +156,9 @@ class DemoIo extends DownloadxIo {
 
   @override
   Future<bool> exists(String path) async =>
-      _files.containsKey(path) || _lengths.containsKey(path) || _dirs.contains(path);
+      _files.containsKey(path) ||
+      _lengths.containsKey(path) ||
+      _dirs.contains(path);
 
   @override
   Future<void> rename(String from, String to) async {
@@ -139,7 +173,8 @@ class DemoIo extends DownloadxIo {
   }
 
   @override
-  String joinPath(List<String> segments) => segments.where((s) => s.isNotEmpty).join('/');
+  String joinPath(List<String> segments) =>
+      segments.where((s) => s.isNotEmpty).join('/');
 
   @override
   Future<List<String>> listDir(String path) async {
@@ -174,18 +209,32 @@ class DemoIo extends DownloadxIo {
 }
 
 class _TextResponse implements FetchResponse {
-  @override final int status;
-  @override final String statusText;
-  @override final FetchHeaders headers;
-  @override final String url;
+  @override
+  final int status;
+  @override
+  final String statusText;
+  @override
+  final FetchHeaders headers;
+  @override
+  final String url;
   final String _body;
 
-  _TextResponse(this.status, this.statusText, this.headers, this.url, this._body);
+  _TextResponse(
+    this.status,
+    this.statusText,
+    this.headers,
+    this.url,
+    this._body,
+  );
 
-  @override bool get ok => status >= 200 && status < 300;
-  @override Stream<List<int>>? get body => null;
-  @override Future<List<int>> bytes() async => _body.codeUnits;
-  @override Future<String> text() async => _body;
+  @override
+  bool get ok => status >= 200 && status < 300;
+  @override
+  Stream<List<int>>? get body => null;
+  @override
+  Future<List<int>> bytes() async => _body.codeUnits;
+  @override
+  Future<String> text() async => _body;
 }
 
 class _DemoResponse implements FetchResponse {
@@ -203,8 +252,16 @@ class _DemoResponse implements FetchResponse {
   final int _baseDelayMs;
   final Random _rng;
 
-  _DemoResponse(this.status, this.statusText, this.headers, this.url, this._signal,
-      this._bodyLen, this._baseDelayMs, this._rng);
+  _DemoResponse(
+    this.status,
+    this.statusText,
+    this.headers,
+    this.url,
+    this._signal,
+    this._bodyLen,
+    this._baseDelayMs,
+    this._rng,
+  );
 
   @override
   bool get ok => status >= 200 && status < 300;
@@ -224,7 +281,9 @@ class _DemoResponse implements FetchResponse {
       await Future<void>.delayed(Duration(milliseconds: _baseDelayMs + jitter));
       final n = min(DemoIo._piece, _bodyLen - sent);
       sent += n;
-      yield Uint8List(n); // synthetic bytes (content is irrelevant for the demo)
+      yield Uint8List(
+        n,
+      ); // synthetic bytes (content is irrelevant for the demo)
     }
   }
 

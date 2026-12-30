@@ -10,6 +10,7 @@ import '../models/settings.dart';
 import 'downloads_api.dart';
 import 'file_actions.dart';
 import 'speed_history.dart';
+import 'speed_meter.dart';
 
 /// Owns the engine. Everything that controls downloads — the main window, the
 /// download windows, the browser extension and agents — goes through here.
@@ -31,22 +32,24 @@ class DownloadService extends ChangeNotifier implements DownloadsApi {
     final settings = await store.load();
     // Also keeps a freshly generated token.
     await store.save(settings);
-    final manager = await createDownloadX(DownloadXConfig(
-      io: io,
-      targetPath: settings.targetPath,
-      cachePath: '$supportDir${Platform.pathSeparator}cache',
-      maxParallel: settings.maxParallel,
-      speedLimit: settings.speedLimit,
-      targetChunkCount: settings.targetChunkCount,
-      minChunkSize: settings.minChunkSize,
-      chunkMode: settings.chunkMode,
-      maxRetries: settings.maxRetries,
-      retryDelay: settings.retryDelay,
-      retryBackoff: settings.retryBackoff,
-      requestTimeout: settings.requestTimeout,
-      journal: settings.journal,
-      headers: settings.headers,
-    ));
+    final manager = await createDownloadX(
+      DownloadXConfig(
+        io: io,
+        targetPath: settings.targetPath,
+        cachePath: '$supportDir${Platform.pathSeparator}cache',
+        maxParallel: settings.maxParallel,
+        speedLimit: settings.speedLimit,
+        targetChunkCount: settings.targetChunkCount,
+        minChunkSize: settings.minChunkSize,
+        chunkMode: settings.chunkMode,
+        maxRetries: settings.maxRetries,
+        retryDelay: settings.retryDelay,
+        retryBackoff: settings.retryBackoff,
+        requestTimeout: settings.requestTimeout,
+        journal: settings.journal,
+        headers: settings.headers,
+      ),
+    );
     final service = DownloadService._(manager, store, settings);
     manager.list().forEach(service._track);
     for (final d in manager.list()) {
@@ -70,15 +73,16 @@ class DownloadService extends ChangeNotifier implements DownloadsApi {
 
   /// Started, but waiting for a free slot. The engine doesn't report this.
   final Set<String> _queued = {};
-  final Map<String, Map<String, double>> _chunkSpeeds = {};
+  final Map<String, SpeedMeter> _meters = {};
 
   /// Speed of each running download, for the overall chart.
   final SpeedHistory totalHistory = SpeedHistory(capacity: 120);
   final ValueNotifier<int> ticker = ValueNotifier(0);
 
   /// Newest first.
-  List<DownloadItem> get items => _items.values.toList()
-    ..sort((a, b) => b.info.addedAt.compareTo(a.info.addedAt));
+  List<DownloadItem> get items =>
+      _items.values.toList()
+        ..sort((a, b) => b.info.addedAt.compareTo(a.info.addedAt));
 
   DownloadItem? item(String id) => _items[id];
 
@@ -95,15 +99,18 @@ class DownloadService extends ChangeNotifier implements DownloadsApi {
     final url = checkUrl(request.url);
     final settings = checkSettings(request.settings, downloadSettingKeys);
     if (!request.duplicate) {
-      final existing =
-          _manager.list().where((d) => d.url == url).firstOrNull;
+      final existing = _manager.list().where((d) => d.url == url).firstOrNull;
       if (existing != null) return (id: existing.id, existed: true);
     }
     // The engine derives the id from the URL, a second copy needs its own.
     final taken = _manager.list().any((d) => d.url == url);
-    final id = taken ? newToken().replaceAll(RegExp('[^A-Za-z0-9]'), 'x') : null;
-    final download =
-        await _manager.addUrl(url, downloadOptions(settings, id: id));
+    final id = taken
+        ? newToken().replaceAll(RegExp('[^A-Za-z0-9]'), 'x')
+        : null;
+    final download = await _manager.addUrl(
+      url,
+      downloadOptions(settings, id: id),
+    );
     _track(download);
     notifyListeners();
     if (request.autoStart) await start(download.id);
@@ -113,12 +120,16 @@ class DownloadService extends ChangeNotifier implements DownloadsApi {
   @override
   Future<ProbeSummary> probe(String url, Map<String, String> headers) async {
     try {
-      return ProbeSummary.of(await probeUrl(ProbeOptions(
-        fetch: _manager.io.fetch,
-        url: checkUrl(url),
-        headers: {..._manager.headers, ...headers},
-        timeoutMs: 15000,
-      )));
+      return ProbeSummary.of(
+        await probeUrl(
+          ProbeOptions(
+            fetch: _manager.io.fetch,
+            url: checkUrl(url),
+            headers: {..._manager.headers, ...headers},
+            timeoutMs: 15000,
+          ),
+        ),
+      );
     } on RequestError {
       rethrow;
     } catch (err) {
@@ -194,7 +205,7 @@ class DownloadService extends ChangeNotifier implements DownloadsApi {
         ? File(d.targetFilePath)
         : null;
     _queued.remove(id);
-    _chunkSpeeds.remove(id);
+    _meters.remove(id);
     // Not disposed: a widget may still hold it for this frame.
     _items.remove(id);
     notifyListeners();
@@ -212,8 +223,11 @@ class DownloadService extends ChangeNotifier implements DownloadsApi {
     final d = _require(id);
     final checked = checkSettings(settings, downloadSettingKeys);
     if (d.state == DownloadState.completed &&
-        (checked.containsKey('filename') || checked.containsKey('targetPath'))) {
-      throw const RequestError('The file is finished and can no longer be moved');
+        (checked.containsKey('filename') ||
+            checked.containsKey('targetPath'))) {
+      throw const RequestError(
+        'The file is finished and can no longer be moved',
+      );
     }
     applyDownloadSettings(d, checked);
     _refresh(id);
@@ -334,11 +348,8 @@ class DownloadService extends ChangeNotifier implements DownloadsApi {
   void _track(Download d) =>
       _items.putIfAbsent(d.id, () => DownloadItem(_describe(d)));
 
-  DownloadInfo _describe(Download d) => DownloadInfo.of(
-        d,
-        queued: _queued.contains(d.id),
-        chunkSpeeds: _chunkSpeeds[d.id] ?? const {},
-      );
+  DownloadInfo _describe(Download d) =>
+      DownloadInfo.of(d, queued: _queued.contains(d.id), speeds: _meters[d.id]);
 
   void _refresh(String id) {
     final d = _manager.getDownload(id);
@@ -355,15 +366,11 @@ class DownloadService extends ChangeNotifier implements DownloadsApi {
       notifyListeners();
     }
     switch (e) {
-      case ChunkProgressEvent():
-        (_chunkSpeeds[id] ??= {})[e.chunkId] = e.instantSpeed;
-      case ChunkLifecycleEvent() when e.status != ChunkStatus.downloading:
-        _chunkSpeeds[id]?.remove(e.chunkId);
       case StateChangeEvent() || CompletedEvent() || ErrorEvent():
         final state = _manager.getDownload(id)?.state;
         if (state == DownloadState.probing) _queued.remove(id);
         if (state == DownloadState.completed) _pinFolder(id);
-        if (state != DownloadState.downloading) _chunkSpeeds.remove(id);
+        if (state != DownloadState.downloading) _meters.remove(id);
         _refresh(id);
         notifyListeners();
       default:
@@ -375,6 +382,9 @@ class DownloadService extends ChangeNotifier implements DownloadsApi {
     final frame = <String, double>{};
     for (final item in _items.values) {
       if (!item.info.phase.isRunning) continue;
+      final d = _manager.getDownload(item.id);
+      if (d == null) continue;
+      (_meters[item.id] ??= SpeedMeter()).sample(d.getChunkSnapshots());
       _refresh(item.id);
       item.tick();
       frame[item.id] = item.info.speed.toDouble();
@@ -405,7 +415,9 @@ class DownloadService extends ChangeNotifier implements DownloadsApi {
 String checkUrl(String input) {
   final url = input.trim();
   final uri = Uri.tryParse(url);
-  if (uri == null || !{'http', 'https'}.contains(uri.scheme) || uri.host.isEmpty) {
+  if (uri == null ||
+      !{'http', 'https'}.contains(uri.scheme) ||
+      uri.host.isEmpty) {
     throw const RequestError('Enter an http or https address');
   }
   return url;

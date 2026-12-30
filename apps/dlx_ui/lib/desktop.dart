@@ -1,6 +1,6 @@
 import 'dart:io';
 
-import 'package:flutter/widgets.dart' show Size;
+import 'package:flutter/widgets.dart' show Offset, Size;
 import 'package:tray_manager/tray_manager.dart';
 import 'package:window_manager/window_manager.dart';
 
@@ -8,13 +8,25 @@ final bool isDesktop = Platform.isLinux || Platform.isWindows;
 
 /// This process's window. Only used on desktop systems.
 class DesktopWindow {
-  DesktopWindow({required String title, required Size size, required Size minimum})
-      : _window = WindowManager.instance.getCurrent() {
+  DesktopWindow({
+    required String title,
+    required Size size,
+    required Size minimum,
+  }) : _window = WindowManager.instance.getCurrent() {
     _window
       ?..title = title
-      ..setSize(size.toNative(), false)
       ..minimumSize = minimum.toNative()
-      ..center();
+      ..setSize(size.toNative(), false);
+    // Window managers on Linux place windows themselves, next to each other.
+    // On Windows the runner always starts in the same corner.
+    if (Platform.isWindows) {
+      final step = 32.0 * (pid ~/ 4 % 8);
+      _window?.center();
+      final at = _window?.position;
+      if (at != null) {
+        _window?.position = Offset(at.x + step, at.y + step).toNative();
+      }
+    }
   }
 
   final Window? _window;

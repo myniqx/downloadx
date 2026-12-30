@@ -11,8 +11,15 @@ enum FieldKind { path, size, duration, integer, number, toggle, chunkMode, map }
 /// How one engine setting is presented. The same list drives the global
 /// settings, the options of a new download and those of a running one.
 class FieldSpec {
-  const FieldSpec(this.key, this.label, this.kind, this.help,
-      {this.min = 0, this.global = true, this.perDownload = true});
+  const FieldSpec(
+    this.key,
+    this.label,
+    this.kind,
+    this.help, {
+    this.min = 0,
+    this.global = true,
+    this.perDownload = true,
+  });
 
   final String key;
   final String label;
@@ -28,36 +35,82 @@ const saveFields = [
 ];
 
 const speedFields = [
-  FieldSpec('speedLimit', 'Speed limit', FieldKind.size,
-      'For example 2 MB. 0 means no limit'),
-  FieldSpec('maxParallel', 'Simultaneous downloads', FieldKind.integer,
-      'The rest wait in the queue',
-      min: 1, perDownload: false),
-  FieldSpec('targetChunkCount', 'Connections per download', FieldKind.integer,
-      'More can be faster, some servers refuse many',
-      min: 1),
-  FieldSpec('chunkMode', 'Connection mode', FieldKind.chunkMode,
-      'Use a single connection for servers that dislike parallel ones'),
-  FieldSpec('minChunkSize', 'Smallest part', FieldKind.size,
-      'Parts below this size are not split further',
-      min: 1),
+  FieldSpec(
+    'speedLimit',
+    'Speed limit',
+    FieldKind.size,
+    'For example 2 MB. 0 means no limit',
+  ),
+  FieldSpec(
+    'maxParallel',
+    'Simultaneous downloads',
+    FieldKind.integer,
+    'The rest wait in the queue',
+    min: 1,
+    perDownload: false,
+  ),
+  FieldSpec(
+    'targetChunkCount',
+    'Connections per download',
+    FieldKind.integer,
+    'More can be faster, some servers refuse many',
+    min: 1,
+  ),
+  FieldSpec(
+    'chunkMode',
+    'Connection mode',
+    FieldKind.chunkMode,
+    'Use a single connection for servers that dislike parallel ones',
+  ),
+  FieldSpec(
+    'minChunkSize',
+    'Smallest part',
+    FieldKind.size,
+    'Parts below this size are not split further',
+    min: 1,
+  ),
 ];
 
 const networkFields = [
-  FieldSpec('maxRetries', 'Retries', FieldKind.integer,
-      'Failed attempts in a row before giving up'),
-  FieldSpec('retryDelay', 'Wait before retrying', FieldKind.duration,
-      'For example 1 s or 500 ms'),
-  FieldSpec('retryBackoff', 'Wait multiplier', FieldKind.number,
-      'Every further wait is this many times longer',
-      min: 1),
-  FieldSpec('requestTimeout', 'Silence timeout', FieldKind.duration,
-      'Reconnect when no data arrives for this long',
-      min: 1, perDownload: false),
-  FieldSpec('headers', 'HTTP headers', FieldKind.map,
-      'Sent with every request, for example Referer or Authorization'),
-  FieldSpec('journal', 'Diagnostic file', FieldKind.toggle,
-      'Record every event in a file next to the partial download'),
+  FieldSpec(
+    'maxRetries',
+    'Retries',
+    FieldKind.integer,
+    'Failed attempts in a row before giving up',
+  ),
+  FieldSpec(
+    'retryDelay',
+    'Wait before retrying',
+    FieldKind.duration,
+    'For example 1 s or 500 ms',
+  ),
+  FieldSpec(
+    'retryBackoff',
+    'Wait multiplier',
+    FieldKind.number,
+    'Every further wait is this many times longer',
+    min: 1,
+  ),
+  FieldSpec(
+    'requestTimeout',
+    'Silence timeout',
+    FieldKind.duration,
+    'Reconnect when no data arrives for this long',
+    min: 1,
+    perDownload: false,
+  ),
+  FieldSpec(
+    'headers',
+    'HTTP headers',
+    FieldKind.map,
+    'Sent with every request, for example Referer or Authorization',
+  ),
+  FieldSpec(
+    'journal',
+    'Diagnostic file',
+    FieldKind.toggle,
+    'Record every event in a file next to the partial download',
+  ),
 ];
 
 /// A label with its control, plus a way back to the inherited value.
@@ -119,7 +172,11 @@ class SettingField extends StatelessWidget {
       child: wide
           ? Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [label, const SizedBox(height: Gap.s), control],
+              children: [
+                label,
+                const SizedBox(height: Gap.s),
+                control,
+              ],
             )
           : Row(
               children: [
@@ -133,56 +190,72 @@ class SettingField extends StatelessWidget {
 
   Widget _control() {
     T fallback<T>(T other) => value is T ? value as T : other;
-    Widget text(String shown, Object? Function(String) parse, String expected) =>
-        SizedBox(
-          width: 130,
-          child: CommitField(
-            label: spec.label,
-            value: shown,
-            textAlign: TextAlign.end,
-            parse: parse,
-            expected: expected,
-            onCommit: onChanged,
-          ),
-        );
+    Widget text(
+      String shown,
+      Object? Function(String) parse,
+      String expected,
+    ) => SizedBox(
+      width: 130,
+      child: CommitField(
+        label: spec.label,
+        value: shown,
+        textAlign: TextAlign.end,
+        parse: parse,
+        expected: expected,
+        onCommit: onChanged,
+      ),
+    );
     int? atLeast(int? v) => v != null && v >= spec.min ? v : null;
 
     return switch (spec.kind) {
       FieldKind.path => FolderField(
-          value: fallback(''), onChanged: onChanged, label: spec.label),
+        value: fallback(''),
+        onChanged: onChanged,
+        label: spec.label,
+      ),
       FieldKind.size => text(
-          spec.key == 'speedLimit' && value == 0
-              ? 'No limit'
-              : editBytes(fallback(0)),
-          (s) => s.trim().toLowerCase() == 'no limit' || s.trim().isEmpty
-              ? atLeast(0)
-              : atLeast(parseBytes(s)),
-          'A size, for example 2 MB'),
-      FieldKind.duration => text(editDuration(fallback(0)),
-          (s) => atLeast(parseDuration(s)), 'A time, for example 30 s'),
+        spec.key == 'speedLimit' && value == 0
+            ? 'No limit'
+            : editBytes(fallback(0)),
+        (s) => s.trim().toLowerCase() == 'no limit' || s.trim().isEmpty
+            ? atLeast(0)
+            : atLeast(parseBytes(s)),
+        'A size, for example 2 MB',
+      ),
+      FieldKind.duration => text(
+        editDuration(fallback(0)),
+        (s) => atLeast(parseDuration(s)),
+        'A time, for example 30 s',
+      ),
       FieldKind.integer => _Stepper(
-          label: spec.label,
-          value: fallback(0),
-          min: spec.min,
-          onChanged: onChanged),
+        label: spec.label,
+        value: fallback(0),
+        min: spec.min,
+        onChanged: onChanged,
+      ),
       FieldKind.number => text(
-          '${fallback<num>(0)}'.replaceFirst(RegExp(r'\.0$'), ''), (s) {
+        '${fallback<num>(0)}'.replaceFirst(RegExp(r'\.0$'), ''),
+        (s) {
           final v = num.tryParse(s.trim().replaceAll(',', '.'));
           return v != null && v >= spec.min ? v : null;
-        }, 'A number of at least ${spec.min}'),
+        },
+        'A number of at least ${spec.min}',
+      ),
       FieldKind.toggle => Switch(value: fallback(false), onChanged: onChanged),
       FieldKind.chunkMode => SegmentedButton<bool>(
-          showSelectedIcon: false,
-          segments: const [
-            ButtonSegment(value: false, label: Text('Automatic')),
-            ButtonSegment(value: true, label: Text('Single')),
-          ],
-          selected: {value == ChunkMode.single.name},
-          onSelectionChanged: (s) => onChanged(
-              (s.single ? ChunkMode.single : ChunkMode.auto).name),
-        ),
+        showSelectedIcon: false,
+        segments: const [
+          ButtonSegment(value: false, label: Text('Automatic')),
+          ButtonSegment(value: true, label: Text('Single')),
+        ],
+        selected: {value == ChunkMode.single.name},
+        onSelectionChanged: (s) =>
+            onChanged((s.single ? ChunkMode.single : ChunkMode.auto).name),
+      ),
       FieldKind.map => MapField(
-          values: (value as Map? ?? const {}).cast(), onChanged: onChanged),
+        values: (value as Map? ?? const {}).cast(),
+        onChanged: onChanged,
+      ),
     };
   }
 }
@@ -257,19 +330,19 @@ class _CommitFieldState extends State<CommitField> {
 
   @override
   Widget build(BuildContext context) => Semantics(
-        label: widget.label,
-        child: TextField(
-          controller: _text,
-          focusNode: _focus,
-          enabled: widget.enabled,
-          textAlign: widget.textAlign,
-          minLines: 1,
-          maxLines: widget.maxLines,
-          style: TextSizes.body,
-          decoration: InputDecoration(hintText: widget.hint, errorText: _error),
-          onSubmitted: (_) => _commit(),
-        ),
-      );
+    label: widget.label,
+    child: TextField(
+      controller: _text,
+      focusNode: _focus,
+      enabled: widget.enabled,
+      textAlign: widget.textAlign,
+      minLines: 1,
+      maxLines: widget.maxLines,
+      style: TextSizes.body,
+      decoration: InputDecoration(hintText: widget.hint, errorText: _error),
+      onSubmitted: (_) => _commit(),
+    ),
+  );
 }
 
 class _Stepper extends StatelessWidget {
@@ -287,34 +360,34 @@ class _Stepper extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          IconButton(
-            tooltip: 'Less',
-            onPressed: value > min ? () => onChanged(value - 1) : null,
-            icon: const Icon(Icons.remove),
-          ),
-          SizedBox(
-            width: 52,
-            child: CommitField(
-              label: label,
-              value: '$value',
-              textAlign: TextAlign.center,
-              parse: (s) {
-                final v = int.tryParse(s.trim());
-                return v != null && v >= min ? v : null;
-              },
-              expected: '≥ $min',
-              onCommit: onChanged,
-            ),
-          ),
-          IconButton(
-            tooltip: 'More',
-            onPressed: () => onChanged(value + 1),
-            icon: const Icon(Icons.add),
-          ),
-        ],
-      );
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      IconButton(
+        tooltip: 'Less',
+        onPressed: value > min ? () => onChanged(value - 1) : null,
+        icon: const Icon(Icons.remove),
+      ),
+      SizedBox(
+        width: 52,
+        child: CommitField(
+          label: label,
+          value: '$value',
+          textAlign: TextAlign.center,
+          parse: (s) {
+            final v = int.tryParse(s.trim());
+            return v != null && v >= min ? v : null;
+          },
+          expected: '≥ $min',
+          onCommit: onChanged,
+        ),
+      ),
+      IconButton(
+        tooltip: 'More',
+        onPressed: () => onChanged(value + 1),
+        icon: const Icon(Icons.add),
+      ),
+    ],
+  );
 }
 
 class FolderField extends StatelessWidget {
@@ -333,26 +406,26 @@ class FolderField extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Row(
-        children: [
-          Expanded(
-            child: CommitField(
-              label: label,
-              value: value,
-              enabled: enabled,
-              parse: (s) => s.trim().isEmpty ? null : s.trim(),
-              expected: 'Enter a folder',
-              onCommit: onChanged,
-            ),
-          ),
-          if (canOpenFiles) ...[
-            const SizedBox(width: Gap.s),
-            OutlinedButton(
-              onPressed: enabled ? _browse : null,
-              child: const Text('Browse'),
-            ),
-          ],
-        ],
-      );
+    children: [
+      Expanded(
+        child: CommitField(
+          label: label,
+          value: value,
+          enabled: enabled,
+          parse: (s) => s.trim().isEmpty ? null : s.trim(),
+          expected: 'Enter a folder',
+          onCommit: onChanged,
+        ),
+      ),
+      if (canOpenFiles) ...[
+        const SizedBox(width: Gap.s),
+        OutlinedButton(
+          onPressed: enabled ? _browse : null,
+          child: const Text('Browse'),
+        ),
+      ],
+    ],
+  );
 
   Future<void> _browse() async {
     final picked = await getDirectoryPath(initialDirectory: value);
@@ -377,8 +450,10 @@ class _MapFieldState extends State<MapField> {
   ];
   late String _sent = '${widget.values}';
 
-  static (TextEditingController, TextEditingController) _row(String k, String v) =>
-      (TextEditingController(text: k), TextEditingController(text: v));
+  static (TextEditingController, TextEditingController) _row(
+    String k,
+    String v,
+  ) => (TextEditingController(text: k), TextEditingController(text: v));
 
   @override
   void didUpdateWidget(MapField old) {
@@ -416,48 +491,48 @@ class _MapFieldState extends State<MapField> {
 
   @override
   Widget build(BuildContext context) => Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          for (final (i, row) in _rows.indexed)
-            Padding(
-              key: ObjectKey(row),
-              padding: const EdgeInsets.only(bottom: Gap.s),
-              // Report once the row is left, not on every letter.
-              child: Focus(
-                skipTraversal: true,
-                canRequestFocus: false,
-                onFocusChange: (inside) {
-                  if (!inside) _changed();
-                },
-                child: Row(
-                  children: [
-                    Expanded(flex: 2, child: _field(row.$1, 'Name')),
-                    const SizedBox(width: Gap.s),
-                    Expanded(flex: 3, child: _field(row.$2, 'Value')),
-                    IconButton(
-                      tooltip: 'Remove',
-                      icon: const Icon(Icons.close),
-                      onPressed: () {
-                        setState(() => _rows.removeAt(i));
-                        _changed();
-                      },
-                    ),
-                  ],
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      for (final (i, row) in _rows.indexed)
+        Padding(
+          key: ObjectKey(row),
+          padding: const EdgeInsets.only(bottom: Gap.s),
+          // Report once the row is left, not on every letter.
+          child: Focus(
+            skipTraversal: true,
+            canRequestFocus: false,
+            onFocusChange: (inside) {
+              if (!inside) _changed();
+            },
+            child: Row(
+              children: [
+                Expanded(flex: 2, child: _field(row.$1, 'Name')),
+                const SizedBox(width: Gap.s),
+                Expanded(flex: 3, child: _field(row.$2, 'Value')),
+                IconButton(
+                  tooltip: 'Remove',
+                  icon: const Icon(Icons.close),
+                  onPressed: () {
+                    setState(() => _rows.removeAt(i));
+                    _changed();
+                  },
                 ),
-              ),
+              ],
             ),
-          TextButton.icon(
-            onPressed: () => setState(() => _rows.add(_row('', ''))),
-            icon: const Icon(Icons.add, size: 17),
-            label: const Text('Add'),
           ),
-        ],
-      );
+        ),
+      TextButton.icon(
+        onPressed: () => setState(() => _rows.add(_row('', ''))),
+        icon: const Icon(Icons.add, size: 17),
+        label: const Text('Add'),
+      ),
+    ],
+  );
 
   Widget _field(TextEditingController controller, String hint) => TextField(
-        controller: controller,
-        style: TextSizes.body,
-        decoration: InputDecoration(hintText: hint),
-        onSubmitted: (_) => _changed(),
-      );
+    controller: controller,
+    style: TextSizes.body,
+    decoration: InputDecoration(hintText: hint),
+    onSubmitted: (_) => _changed(),
+  );
 }

@@ -21,7 +21,8 @@ class DownloadBar extends StatelessWidget {
     final colors = context.colors;
     final color = colors.phase(info.phase);
     final total = info.totalBytes;
-    final parts = !info.isHls &&
+    final parts =
+        !info.isHls &&
         total != null &&
         total > 0 &&
         info.chunks.isNotEmpty &&
@@ -37,7 +38,12 @@ class DownloadBar extends StatelessWidget {
               ? CustomPaint(
                   size: Size.infinite,
                   painter: _PartsPainter(
-                      info.chunks, total, colors.raised, color, colors.bad),
+                    info.chunks,
+                    total,
+                    colors.raised,
+                    color,
+                    colors.bad,
+                  ),
                 )
               : LinearProgressIndicator(
                   // An endless animation only while something is happening.
@@ -67,7 +73,8 @@ class _PartsPainter extends CustomPainter {
     canvas.drawRect(Offset.zero & size, paint);
     for (final c in chunks) {
       if (c.downloadedBytes <= 0) continue;
-      final slow = c.status == ChunkStatus.failed ||
+      final slow =
+          c.status == ChunkStatus.failed ||
           (c.status == ChunkStatus.downloading &&
               c.quality == ChunkQuality.stalled);
       paint.color = slow ? stalled : fill;
@@ -120,12 +127,19 @@ class SpeedChart extends StatelessWidget {
             Positioned.fill(
               child: CustomPaint(
                 painter: _AreaPainter(
-                    history, history.revision, peak, limit, colors),
+                  history,
+                  history.revision,
+                  peak,
+                  limit,
+                  colors,
+                ),
               ),
             ),
             if (labels && peak > 0)
-              Text(formatSpeed(peak),
-                  style: TextSizes.small.copyWith(color: colors.faint)),
+              Text(
+                formatSpeed(peak),
+                style: TextSizes.small.copyWith(color: colors.faint),
+              ),
           ],
         ),
       ),
@@ -149,7 +163,10 @@ class _AreaPainter extends CustomPainter {
       ..color = colors.line
       ..strokeWidth = 1;
     canvas.drawLine(
-        Offset(0, size.height - .5), Offset(size.width, size.height - .5), base);
+      Offset(0, size.height - .5),
+      Offset(size.width, size.height - .5),
+      base,
+    );
     if (peak <= 0 || frames.length < 2) return;
 
     final scale = (size.height - 4) / (peak * 1.1);
@@ -172,7 +189,9 @@ class _AreaPainter extends CustomPainter {
         area.lineTo(left + j * step, y(below[j]));
       }
       canvas.drawPath(
-          area..close(), Paint()..color = colors.series(i).withValues(alpha: .45));
+        area..close(),
+        Paint()..color = colors.series(i).withValues(alpha: .45),
+      );
       below = top;
     }
 
@@ -218,14 +237,20 @@ class ConnectionList extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
-    final active = info.chunks
-        .where((c) =>
-            c.status == ChunkStatus.downloading || c.status == ChunkStatus.failed)
-        .toList()
-      ..sort((a, b) => a.offset.compareTo(b.offset));
+    final active =
+        info.chunks
+            .where(
+              (c) =>
+                  c.status == ChunkStatus.downloading ||
+                  c.status == ChunkStatus.failed,
+            )
+            .toList()
+          ..sort((a, b) => a.offset.compareTo(b.offset));
     if (active.isEmpty) {
-      return Text('No open connections',
-          style: TextSizes.small.copyWith(color: colors.muted));
+      return Text(
+        'No open connections',
+        style: TextSizes.small.copyWith(color: colors.muted),
+      );
     }
     return Column(
       children: [
@@ -253,28 +278,32 @@ class ConnectionList extends StatelessWidget {
                   child: Text(
                     _label(c),
                     textAlign: TextAlign.end,
-                    style: TextSizes.number
-                        .copyWith(fontSize: 12, color: colors.muted),
+                    style: TextSizes.number.copyWith(
+                      fontSize: 12,
+                      color: colors.muted,
+                    ),
                   ),
                 ),
               ],
             ),
           ),
         if (active.length > _shown)
-          Text('and ${active.length - _shown} more',
-              style: TextSizes.small.copyWith(color: colors.muted)),
+          Text(
+            'and ${active.length - _shown} more',
+            style: TextSizes.small.copyWith(color: colors.muted),
+          ),
       ],
     );
   }
 
   static Color _color(DlxColors colors, ChunkSnapshot c) =>
       c.status == ChunkStatus.failed
-          ? colors.bad
-          : switch (c.quality) {
-              ChunkQuality.good => colors.accent,
-              ChunkQuality.poor => colors.warn,
-              ChunkQuality.stalled => colors.bad,
-            };
+      ? colors.bad
+      : switch (c.quality) {
+          ChunkQuality.good => colors.accent,
+          ChunkQuality.poor => colors.warn,
+          ChunkQuality.stalled => colors.bad,
+        };
 
   String _label(ChunkSnapshot c) {
     if (c.status == ChunkStatus.failed) return 'failed';
@@ -282,10 +311,10 @@ class ConnectionList extends StatelessWidget {
     final note = c.retries > 0
         ? 'retry ${c.retries}'
         : c.quality == ChunkQuality.good
-            ? null
-            : c.quality == ChunkQuality.poor
-                ? 'slow'
-                : 'stalled';
+        ? null
+        : c.quality == ChunkQuality.poor
+        ? 'slow'
+        : 'stalled';
     return note == null ? speed : '$note · $speed';
   }
 }

@@ -26,8 +26,12 @@ String formatDuration(int ms) {
   return '${hours ~/ 24}d ${hours % 24}h';
 }
 
-String formatPercent(double? fraction) =>
-    fraction == null ? '—' : '${(fraction * 100).toStringAsFixed(1)}%';
+/// Rounds down: 100% means done.
+String formatPercent(double? fraction) => switch (fraction) {
+  null => '—',
+  >= 1 => '100%',
+  _ => '${((fraction * 1000).floor() / 10).toStringAsFixed(1)}%',
+};
 
 /// A size for an input field: exact, with the largest unit that fits.
 String editBytes(int bytes) {
@@ -46,7 +50,13 @@ int? parseBytes(String text) {
   final m = RegExp(r'^(\d+(?:[.,]\d+)?)\s*([kmgt]?)i?b?(?:/s)?$')
       .firstMatch(text.trim().toLowerCase());
   if (m == null) return null;
-  const factors = {'': 1, 'k': 1 << 10, 'm': 1 << 20, 'g': 1 << 30, 't': 1 << 40};
+  const factors = {
+    '': 1,
+    'k': 1 << 10,
+    'm': 1 << 20,
+    'g': 1 << 30,
+    't': 1 << 40,
+  };
   final value = double.parse(m[1]!.replaceAll(',', '.'));
   return (value * factors[m[2]]!).round();
 }

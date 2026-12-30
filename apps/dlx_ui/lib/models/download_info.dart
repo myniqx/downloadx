@@ -1,5 +1,7 @@
 import 'package:downloadx/downloadx.dart';
 
+import '../services/speed_meter.dart';
+
 /// What the user sees as the state of a download. Adds `queued` to the engine's
 /// states, which only knows "not running yet".
 enum Phase {
@@ -38,8 +40,6 @@ class DownloadInfo {
   final String id;
   final String url;
   final String filename;
-
-  /// The user chose [filename]; otherwise it follows the server.
   final Phase phase;
   final int? totalBytes;
   final int downloadedBytes;
@@ -96,11 +96,13 @@ class DownloadInfo {
   factory DownloadInfo.of(
     Download d, {
     required bool queued,
-    Map<String, double> chunkSpeeds = const {},
+    SpeedMeter? speeds,
   }) {
     final desc = d.describe();
     final meta = d.meta;
     final phase = Phase.of(d.state, queued: queued);
+    final total = desc.totalBytes;
+    final speed = phase == Phase.downloading ? (speeds?.total ?? 0).round() : 0;
     return DownloadInfo(
       id: d.id,
       url: d.url,
@@ -108,12 +110,17 @@ class DownloadInfo {
       phase: phase,
       totalBytes: desc.totalBytes,
       downloadedBytes: desc.downloadedBytes,
-      speed: phase == Phase.downloading ? desc.totalSpeedBps : 0,
-      etaMs: phase == Phase.downloading ? desc.etaMs : null,
+      speed: speed,
+      etaMs: switch (phase) {
+        Phase.downloading when total == null => desc.etaMs,
+        Phase.downloading when speed > 0 =>
+          ((total! - desc.downloadedBytes) / speed * 1000).round(),
+        _ => null,
+      },
       elapsedMs: desc.elapsedMs,
       addedAt: desc.addedAt,
       completedAt: desc.completedAt,
-      error: desc.errorMessage,
+      error: desc.errorMessage?.replaceFirst(RegExp('^probe: '), ''),
       description: desc.description,
       metadata: desc.metadata ?? const {},
       isHls: meta.isHls || desc.hlsTotalSegments != null,
@@ -124,7 +131,7 @@ class DownloadInfo {
           : meta.acceptsRanges,
       contentType: meta.contentType,
       chunks: d.getChunkSnapshots(),
-      chunkSpeeds: Map.of(chunkSpeeds),
+      chunkSpeeds: speeds?.chunks ?? const {},
       config: {
         'targetPath': d.targetPath,
         'speedLimit': d.speedLimit.toInt(),
@@ -177,58 +184,59 @@ class DownloadInfo {
       chunks.where((c) => c.status == ChunkStatus.downloading).length;
 
   Map<String, Object?> toJson() => {
-        'id': id,
-        'url': url,
-        'filename': filename,
-        'phase': phase.name,
-        'totalBytes': totalBytes,
-        'downloadedBytes': downloadedBytes,
-        'speed': speed,
-        'etaMs': etaMs,
-        'elapsedMs': elapsedMs,
-        'addedAt': addedAt,
-        'completedAt': completedAt,
-        'error': error,
-        'description': description,
-        'metadata': metadata,
-        'isHls': isHls,
-        'segmentsDone': segmentsDone,
-        'segmentsTotal': segmentsTotal,
-        'acceptsRanges': acceptsRanges,
-        'contentType': contentType,
-        'chunks': [for (final c in chunks) c.toJson()],
-        'chunkSpeeds': chunkSpeeds,
-        'config': config,
-        'overrides': overrides.toList(),
-      };
+    'id': id,
+    'url': url,
+    'filename': filename,
+    'phase': phase.name,
+    'totalBytes': totalBytes,
+    'downloadedBytes': downloadedBytes,
+    'speed': speed,
+    'etaMs': etaMs,
+    'elapsedMs': elapsedMs,
+    'addedAt': addedAt,
+    'completedAt': completedAt,
+    'error': error,
+    'description': description,
+    'metadata': metadata,
+    'isHls': isHls,
+    'segmentsDone': segmentsDone,
+    'segmentsTotal': segmentsTotal,
+    'acceptsRanges': acceptsRanges,
+    'contentType': contentType,
+    'chunks': [for (final c in chunks) c.toJson()],
+    'chunkSpeeds': chunkSpeeds,
+    'config': config,
+    'overrides': overrides.toList(),
+  };
 
   factory DownloadInfo.fromJson(Map<String, dynamic> j) => DownloadInfo(
-        id: j['id'] as String,
-        url: j['url'] as String,
-        filename: j['filename'] as String,
-        phase: Phase.values.byName(j['phase'] as String),
-        totalBytes: j['totalBytes'] as int?,
-        downloadedBytes: j['downloadedBytes'] as int,
-        speed: j['speed'] as int,
-        etaMs: j['etaMs'] as int?,
-        elapsedMs: j['elapsedMs'] as int,
-        addedAt: j['addedAt'] as int,
-        completedAt: j['completedAt'] as int?,
-        error: j['error'] as String?,
-        description: j['description'] as String?,
-        metadata: (j['metadata'] as Map).cast(),
-        isHls: j['isHls'] as bool,
-        segmentsDone: j['segmentsDone'] as int?,
-        segmentsTotal: j['segmentsTotal'] as int?,
-        acceptsRanges: j['acceptsRanges'] as bool?,
-        contentType: j['contentType'] as String?,
-        chunks: [
-          for (final c in j['chunks'] as List)
-            ChunkSnapshot.fromJson(c as Map<String, dynamic>),
-        ],
-        chunkSpeeds: (j['chunkSpeeds'] as Map)
-            .map((k, v) => MapEntry(k as String, (v as num).toDouble())),
-        config: (j['config'] as Map).cast(),
-        overrides: (j['overrides'] as List).cast<String>().toSet(),
-      );
+    id: j['id'] as String,
+    url: j['url'] as String,
+    filename: j['filename'] as String,
+    phase: Phase.values.byName(j['phase'] as String),
+    totalBytes: j['totalBytes'] as int?,
+    downloadedBytes: j['downloadedBytes'] as int,
+    speed: j['speed'] as int,
+    etaMs: j['etaMs'] as int?,
+    elapsedMs: j['elapsedMs'] as int,
+    addedAt: j['addedAt'] as int,
+    completedAt: j['completedAt'] as int?,
+    error: j['error'] as String?,
+    description: j['description'] as String?,
+    metadata: (j['metadata'] as Map).cast(),
+    isHls: j['isHls'] as bool,
+    segmentsDone: j['segmentsDone'] as int?,
+    segmentsTotal: j['segmentsTotal'] as int?,
+    acceptsRanges: j['acceptsRanges'] as bool?,
+    contentType: j['contentType'] as String?,
+    chunks: [
+      for (final c in j['chunks'] as List)
+        ChunkSnapshot.fromJson(c as Map<String, dynamic>),
+    ],
+    chunkSpeeds: (j['chunkSpeeds'] as Map).map(
+      (k, v) => MapEntry(k as String, (v as num).toDouble()),
+    ),
+    config: (j['config'] as Map).cast(),
+    overrides: (j['overrides'] as List).cast<String>().toSet(),
+  );
 }

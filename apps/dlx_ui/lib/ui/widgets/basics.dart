@@ -91,7 +91,12 @@ class Panel extends StatelessWidget {
 }
 
 class EmptyState extends StatelessWidget {
-  const EmptyState({super.key, required this.icon, required this.title, this.hint});
+  const EmptyState({
+    super.key,
+    required this.icon,
+    required this.title,
+    this.hint,
+  });
 
   final IconData icon;
   final String title;
@@ -111,9 +116,11 @@ class EmptyState extends StatelessWidget {
             Text(title, style: TextSizes.heading, textAlign: TextAlign.center),
             if (hint != null) ...[
               const SizedBox(height: Gap.xs),
-              Text(hint!,
-                  textAlign: TextAlign.center,
-                  style: TextSizes.body.copyWith(color: colors.muted)),
+              Text(
+                hint!,
+                textAlign: TextAlign.center,
+                style: TextSizes.body.copyWith(color: colors.muted),
+              ),
             ],
           ],
         ),

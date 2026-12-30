@@ -31,78 +31,87 @@ class DownloadView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => DefaultTabController(
-        key: ValueKey(item.id),
-        length: 3,
-        child: ListenableBuilder(
-          listenable: item,
-          builder: (context, _) {
-            final info = item.info;
-            final colors = context.colors;
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(Gap.l, Gap.m, Gap.s, 0),
-                  child: Row(
-                    children: [
-                      FileIcon(info: info),
-                      const SizedBox(width: Gap.m),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Tooltip(
-                              message: info.filename,
-                              child: Text(info.filename,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextSizes.heading),
-                            ),
-                            Text(Uri.tryParse(info.url)?.host ?? info.url,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextSizes.small
-                                    .copyWith(color: colors.muted)),
-                          ],
+    key: ValueKey(item.id),
+    length: 3,
+    child: ListenableBuilder(
+      listenable: item,
+      builder: (context, _) {
+        final info = item.info;
+        final colors = context.colors;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(Gap.l, Gap.m, Gap.s, 0),
+              child: Row(
+                children: [
+                  FileIcon(info: info),
+                  const SizedBox(width: Gap.m),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Tooltip(
+                          message: info.filename,
+                          child: Text(
+                            info.filename,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextSizes.heading,
+                          ),
                         ),
-                      ),
-                      ?header,
-                    ],
+                        Text(
+                          Uri.tryParse(info.url)?.host ?? info.url,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextSizes.small.copyWith(color: colors.muted),
+                        ),
+                      ],
+                    ),
                   ),
-                ),
-                const SizedBox(height: Gap.s),
-                TabBar(
-                  dividerColor: colors.line,
-                  labelStyle: TextSizes.body
-                      .copyWith(fontWeight: FontWeight.w600, fontFamily: 'Inter'),
-                  unselectedLabelStyle:
-                      TextSizes.body.copyWith(fontFamily: 'Inter'),
-                  tabs: const [
-                    Tab(height: 36, text: 'Progress'),
-                    Tab(height: 36, text: 'Options'),
-                    Tab(height: 36, text: 'Log'),
-                  ],
-                ),
-                Expanded(
-                  child: TabBarView(
-                    children: [
-                      _ProgressTab(item: item),
-                      _OptionsTab(info: info, api: api),
-                      _LogTab(item: item, api: api),
-                    ],
-                  ),
-                ),
-                const Divider(),
-                Padding(
-                  padding: const EdgeInsets.all(Gap.m),
-                  child: DownloadActions(
-                      info: info, api: api, onRemoved: onRemoved),
-                ),
+                  ?header,
+                ],
+              ),
+            ),
+            const SizedBox(height: Gap.s),
+            TabBar(
+              dividerColor: colors.line,
+              labelStyle: TextSizes.body.copyWith(
+                fontWeight: FontWeight.w600,
+                fontFamily: 'Inter',
+              ),
+              unselectedLabelStyle: TextSizes.body.copyWith(
+                fontFamily: 'Inter',
+              ),
+              tabs: const [
+                Tab(height: 36, text: 'Progress'),
+                Tab(height: 36, text: 'Options'),
+                Tab(height: 36, text: 'Log'),
               ],
-            );
-          },
-        ),
-      );
+            ),
+            Expanded(
+              child: TabBarView(
+                children: [
+                  _ProgressTab(item: item),
+                  _OptionsTab(info: info, api: api),
+                  _LogTab(item: item, api: api),
+                ],
+              ),
+            ),
+            const Divider(),
+            Padding(
+              padding: const EdgeInsets.all(Gap.m),
+              child: DownloadActions(
+                info: info,
+                api: api,
+                onRemoved: onRemoved,
+              ),
+            ),
+          ],
+        );
+      },
+    ),
+  );
 }
 
 class FileIcon extends StatelessWidget {
@@ -126,10 +135,10 @@ class FileIcon extends StatelessWidget {
     final icon = info.isHls
         ? Icons.movie_outlined
         : _types.entries
-                .where((e) => e.value.split(' ').contains(type))
-                .firstOrNull
-                ?.key ??
-            Icons.insert_drive_file_outlined;
+                  .where((e) => e.value.split(' ').contains(type))
+                  .firstOrNull
+                  ?.key ??
+              Icons.insert_drive_file_outlined;
     return Container(
       width: 36,
       height: 36,
@@ -175,31 +184,47 @@ class _ProgressTab extends StatelessWidget {
               info.progress == null
                   ? formatBytes(info.downloadedBytes)
                   : formatPercent(info.progress),
-              style: TextSizes.number
-                  .copyWith(fontSize: 30, fontWeight: FontWeight.w600),
+              style: TextSizes.number.copyWith(
+                fontSize: 30,
+                fontWeight: FontWeight.w600,
+              ),
             ),
             const Spacer(),
-            Text(info.phase.label,
-                style: TextSizes.body.copyWith(
-                    color: phaseColor, fontWeight: FontWeight.w600)),
+            Text(
+              info.phase.label,
+              style: TextSizes.body.copyWith(
+                color: phaseColor,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
           ],
         ),
         const SizedBox(height: Gap.s),
         DownloadBar(info: info, height: 10),
         const SizedBox(height: Gap.s),
-        Text(amountText(info),
-            style: TextSizes.number.copyWith(color: colors.muted)),
+        Text(
+          amountText(info),
+          style: TextSizes.number.copyWith(color: colors.muted),
+        ),
         if (info.error != null && info.phase == Phase.failed) ...[
           const SizedBox(height: Gap.m),
-          _Notice(icon: Icons.error_outline, color: colors.bad, text: info.error!),
+          _Notice(
+            icon: Icons.error_outline,
+            color: colors.bad,
+            text: info.error!,
+          ),
         ],
         const SizedBox(height: Gap.l),
         Row(
           children: [
-            _Stat('Speed',
-                info.phase == Phase.downloading ? formatSpeed(info.speed) : '—'),
-            _Stat('Time left',
-                info.etaMs == null ? '—' : formatDuration(info.etaMs!)),
+            _Stat(
+              'Speed',
+              info.phase == Phase.downloading ? formatSpeed(info.speed) : '—',
+            ),
+            _Stat(
+              'Time left',
+              info.etaMs == null ? '—' : formatDuration(info.etaMs!),
+            ),
             _Stat('Elapsed', formatDuration(info.elapsedMs)),
           ],
         ),
@@ -221,7 +246,8 @@ class _ProgressTab extends StatelessWidget {
         if (info.acceptsRanges != null)
           _Fact('Can be resumed', info.acceptsRanges! ? 'Yes' : 'No'),
         _Fact('Added', _time(info.addedAt)),
-        if (info.completedAt != null) _Fact('Finished', _time(info.completedAt!)),
+        if (info.completedAt != null)
+          _Fact('Finished', _time(info.completedAt!)),
         if (info.description != null) _Fact('Note', info.description!),
         for (final e in info.metadata.entries) _Fact(e.key, e.value),
       ],
@@ -243,15 +269,18 @@ class _Notice extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Icon(icon, size: 18, color: color),
-          const SizedBox(width: Gap.s),
-          Expanded(
-            child: SelectableText(text, style: TextSizes.body.copyWith(color: color)),
-          ),
-        ],
-      );
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      Icon(icon, size: 18, color: color),
+      const SizedBox(width: Gap.s),
+      Expanded(
+        child: SelectableText(
+          text,
+          style: TextSizes.body.copyWith(color: color),
+        ),
+      ),
+    ],
+  );
 }
 
 class _Stat extends StatelessWidget {
@@ -261,19 +290,25 @@ class _Stat extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Expanded(
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(label,
-                style: TextSizes.small.copyWith(color: context.colors.muted)),
-            const SizedBox(height: 2),
-            Text(value,
-                maxLines: 1,
-                style: TextSizes.number
-                    .copyWith(fontSize: 15, fontWeight: FontWeight.w600)),
-          ],
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          label,
+          style: TextSizes.small.copyWith(color: context.colors.muted),
         ),
-      );
+        const SizedBox(height: 2),
+        Text(
+          value,
+          maxLines: 1,
+          style: TextSizes.number.copyWith(
+            fontSize: 15,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+      ],
+    ),
+  );
 }
 
 class _Fact extends StatelessWidget {
@@ -292,15 +327,19 @@ class _Fact extends StatelessWidget {
         children: [
           SizedBox(
             width: 116,
-            child: Text(label,
-                overflow: TextOverflow.ellipsis,
-                style: TextSizes.small.copyWith(color: colors.muted)),
+            child: Text(
+              label,
+              overflow: TextOverflow.ellipsis,
+              style: TextSizes.small.copyWith(color: colors.muted),
+            ),
           ),
           Expanded(
-            child: Text(value,
-                maxLines: 3,
-                overflow: TextOverflow.ellipsis,
-                style: TextSizes.small),
+            child: Text(
+              value,
+              maxLines: 3,
+              overflow: TextOverflow.ellipsis,
+              style: TextSizes.small,
+            ),
           ),
           if (copy)
             Tooltip(
@@ -436,7 +475,9 @@ class _LogTabState extends State<_LogTab> {
         Expanded(
           child: _lines.isEmpty
               ? const EmptyState(
-                  icon: Icons.notes_outlined, title: 'Nothing logged yet')
+                  icon: Icons.notes_outlined,
+                  title: 'Nothing logged yet',
+                )
               : SelectionArea(
                   child: ListView.builder(
                     padding: const EdgeInsets.all(Gap.l),
@@ -447,22 +488,24 @@ class _LogTabState extends State<_LogTab> {
                       return Padding(
                         padding: const EdgeInsets.only(bottom: 6),
                         child: Text.rich(
-                          TextSpan(children: [
-                            TextSpan(
-                              text: '${_clock(line.timestamp)}  ',
-                              style: TextStyle(color: colors.faint),
-                            ),
-                            TextSpan(
-                              text: line.message,
-                              style: TextStyle(
-                                color: switch (line.level.name) {
-                                  'error' => colors.bad,
-                                  'warn' => colors.warn,
-                                  _ => colors.text,
-                                },
+                          TextSpan(
+                            children: [
+                              TextSpan(
+                                text: '${_clock(line.timestamp)}  ',
+                                style: TextStyle(color: colors.faint),
                               ),
-                            ),
-                          ]),
+                              TextSpan(
+                                text: line.message,
+                                style: TextStyle(
+                                  color: switch (line.level.name) {
+                                    'error' => colors.bad,
+                                    'warn' => colors.warn,
+                                    _ => colors.text,
+                                  },
+                                ),
+                              ),
+                            ],
+                          ),
                           style: TextSizes.number.copyWith(fontSize: 12),
                         ),
                       );
@@ -479,12 +522,12 @@ class _LogTabState extends State<_LogTab> {
               label: const Text('Copy report'),
               onPressed: () => guard(context, () async {
                 final report = await widget.api.report(widget.item.id);
-                await Clipboard.setData(ClipboardData(
-                  text: '$report\n\n${[
-                    for (final l in _lines)
-                      '${_clock(l.timestamp)} ${l.level.name}: ${l.message}',
-                  ].join('\n')}',
-                ));
+                await Clipboard.setData(
+                  ClipboardData(
+                    text:
+                        '$report\n\n${[for (final l in _lines) '${_clock(l.timestamp)} ${l.level.name}: ${l.message}'].join('\n')}',
+                  ),
+                );
                 if (context.mounted) notify(context, 'Report copied');
               }),
             ),
@@ -494,9 +537,10 @@ class _LogTabState extends State<_LogTab> {
     );
   }
 
-  static String _clock(int ms) => DateTime.fromMillisecondsSinceEpoch(ms)
-      .toIso8601String()
-      .substring(11, 19);
+  static String _clock(int ms) =>
+      DateTime.fromMillisecondsSinceEpoch(ms)
+          .toIso8601String()
+          .substring(11, 19);
 }
 
 /// The main action for the current state, and the rest in a menu.
@@ -521,31 +565,31 @@ class DownloadActions extends StatelessWidget {
         Expanded(
           child: phase == Phase.completed
               ? (canOpenFiles
-                  ? FilledButton.icon(
-                      onPressed: () => guard(context, () => api.openFile(id)),
-                      icon: const Icon(Icons.open_in_new, size: 17),
-                      label: const Text('Open'),
-                    )
-                  : FilledButton.icon(
-                      onPressed: () => guard(context, () => api.restart(id)),
-                      icon: const Icon(Icons.refresh, size: 17),
-                      label: const Text('Download again'),
-                    ))
+                    ? FilledButton.icon(
+                        onPressed: () => guard(context, () => api.openFile(id)),
+                        icon: const Icon(Icons.open_in_new, size: 17),
+                        label: const Text('Open'),
+                      )
+                    : FilledButton.icon(
+                        onPressed: () => guard(context, () => api.restart(id)),
+                        icon: const Icon(Icons.refresh, size: 17),
+                        label: const Text('Download again'),
+                      ))
               : phase.canPause
-                  ? FilledButton.icon(
-                      onPressed: () => guard(context, () => api.pause(id)),
-                      icon: const Icon(Icons.pause, size: 17),
-                      label: const Text('Pause'),
-                    )
-                  : FilledButton.icon(
-                      onPressed: () => guard(context, () => api.start(id)),
-                      icon: const Icon(Icons.play_arrow, size: 17),
-                      label: Text(switch (phase) {
-                        Phase.failed => 'Try again',
-                        Phase.idle => 'Start',
-                        _ => 'Resume',
-                      }),
-                    ),
+              ? FilledButton.icon(
+                  onPressed: () => guard(context, () => api.pause(id)),
+                  icon: const Icon(Icons.pause, size: 17),
+                  label: const Text('Pause'),
+                )
+              : FilledButton.icon(
+                  onPressed: () => guard(context, () => api.start(id)),
+                  icon: const Icon(Icons.play_arrow, size: 17),
+                  label: Text(switch (phase) {
+                    Phase.failed => 'Try again',
+                    Phase.idle => 'Start',
+                    _ => 'Resume',
+                  }),
+                ),
         ),
         if (phase == Phase.completed && canOpenFiles) ...[
           const SizedBox(width: Gap.s),
@@ -582,34 +626,47 @@ class DownloadMenu extends StatelessWidget {
   Widget build(BuildContext context) {
     final done = info.phase == Phase.completed;
     PopupMenuItem<VoidCallback> entry(
-            IconData icon, String label, VoidCallback run) =>
-        PopupMenuItem(
-          value: run,
-          height: 38,
-          child: Row(children: [
-            Icon(icon, size: 17, color: context.colors.muted),
-            const SizedBox(width: Gap.m),
-            Text(label),
-          ]),
-        );
+      IconData icon,
+      String label,
+      VoidCallback run,
+    ) => PopupMenuItem(
+      value: run,
+      height: 38,
+      child: Row(
+        children: [
+          Icon(icon, size: 17, color: context.colors.muted),
+          const SizedBox(width: Gap.m),
+          Text(label),
+        ],
+      ),
+    );
     return PopupMenuButton<VoidCallback>(
       tooltip: 'More',
       icon: const Icon(Icons.more_vert),
       onSelected: (run) => run(),
       itemBuilder: (_) => [
         if (onOpenWindow != null)
-          entry(Icons.picture_in_picture_alt_outlined, 'Open in its own window',
-              onOpenWindow!),
+          entry(
+            Icons.picture_in_picture_alt_outlined,
+            'Open in its own window',
+            onOpenWindow!,
+          ),
         entry(Icons.link, 'Copy address', () {
           Clipboard.setData(ClipboardData(text: info.url));
           notify(context, 'Address copied');
         }),
-        entry(Icons.refresh, done ? 'Download again' : 'Start over',
-            () => _restart(context)),
+        entry(
+          Icons.refresh,
+          done ? 'Download again' : 'Start over',
+          () => _restart(context),
+        ),
         entry(Icons.close, 'Remove from list', () => _remove(context)),
         if (done)
-          entry(Icons.delete_outline, 'Delete file',
-              () => _remove(context, deleteFile: true)),
+          entry(
+            Icons.delete_outline,
+            'Delete file',
+            () => _remove(context, deleteFile: true),
+          ),
       ],
     );
   }
@@ -617,11 +674,13 @@ class DownloadMenu extends StatelessWidget {
   Future<void> _restart(BuildContext context) async {
     if (info.phase != Phase.completed &&
         info.downloadedBytes > 0 &&
-        !await confirm(context,
-            title: 'Start over?',
-            message:
-                'The ${formatBytes(info.downloadedBytes)} downloaded so far will be discarded.',
-            action: 'Start over')) {
+        !await confirm(
+          context,
+          title: 'Start over?',
+          message:
+              'The ${formatBytes(info.downloadedBytes)} downloaded so far will be discarded.',
+          action: 'Start over',
+        )) {
       return;
     }
     if (context.mounted) await guard(context, () => api.restart(info.id));
@@ -630,12 +689,14 @@ class DownloadMenu extends StatelessWidget {
   Future<void> _remove(BuildContext context, {bool deleteFile = false}) async {
     final losesData = info.phase != Phase.completed && info.downloadedBytes > 0;
     if ((deleteFile || losesData) &&
-        !await confirm(context,
-            title: deleteFile ? 'Delete the file?' : 'Remove this download?',
-            message: deleteFile
-                ? '${info.filename} will be deleted from your disk.'
-                : 'The ${formatBytes(info.downloadedBytes)} downloaded so far will be deleted.',
-            action: deleteFile ? 'Delete' : 'Remove')) {
+        !await confirm(
+          context,
+          title: deleteFile ? 'Delete the file?' : 'Remove this download?',
+          message: deleteFile
+              ? '${info.filename} will be deleted from your disk.'
+              : 'The ${formatBytes(info.downloadedBytes)} downloaded so far will be deleted.',
+          action: deleteFile ? 'Delete' : 'Remove',
+        )) {
       return;
     }
     if (!context.mounted) return;

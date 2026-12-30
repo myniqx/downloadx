@@ -49,9 +49,9 @@ class McpService extends ChangeNotifier {
       serverFactory: (_) => _build(),
       authenticationHandler: (request) =>
           request.headers.value(HttpHeaders.authorizationHeader) ==
-                  'Bearer ${_service.settings.mcpToken}'
-              ? const StreamableMcpAuthenticationResult.allow()
-              : const StreamableMcpAuthenticationResult.unauthorized(),
+              'Bearer ${_service.settings.mcpToken}'
+          ? const StreamableMcpAuthenticationResult.allow()
+          : const StreamableMcpAuthenticationResult.unauthorized(),
     );
     try {
       await server.start();
@@ -81,9 +81,14 @@ class McpService extends ChangeNotifier {
 
   McpServer _build() {
     final server = McpServer(
-      const Implementation(name: 'dlx', title: 'dlx downloads', version: '1.0.0'),
+      const Implementation(
+        name: 'dlx',
+        title: 'dlx downloads',
+        version: '1.0.0',
+      ),
       options: const McpServerOptions(
-        instructions: 'Manages downloads in the dlx app on this computer. '
+        instructions:
+            'Manages downloads in the dlx app on this computer. '
             'Typical use: add_download, then wait_for_download with the '
             'returned id. Sizes are bytes, durations are milliseconds, '
             'speeds are bytes per second.',
@@ -117,8 +122,9 @@ class McpService extends ChangeNotifier {
         ),
         callback: (args, _) async {
           try {
-            return CallToolResult.fromContent(
-                [TextContent(text: jsonEncode(await run(args)))]);
+            return CallToolResult.fromContent([
+              TextContent(text: jsonEncode(await run(args))),
+            ]);
           } catch (err) {
             return CallToolResult(
               isError: true,
@@ -177,13 +183,15 @@ class McpService extends ChangeNotifier {
         ..._downloadProperties,
       },
       (args) async {
-        final added = await _service.add(AddRequest(
-          url: args['url'] as String,
-          autoStart: args['start'] as bool? ?? true,
-          settings: {...args}
-            ..remove('url')
-            ..remove('start'),
-        ));
+        final added = await _service.add(
+          AddRequest(
+            url: args['url'] as String,
+            autoStart: args['start'] as bool? ?? true,
+            settings: {...args}
+              ..remove('url')
+              ..remove('start'),
+          ),
+        );
         return {..._summaryOf(added.id), 'alreadyInList': added.existed};
       },
       required: ['url'],
@@ -201,7 +209,9 @@ class McpService extends ChangeNotifier {
       (args) async {
         final target = args['id'] as String;
         _summaryOf(target);
-        await _service.whenSettled(target).timeout(
+        await _service
+            .whenSettled(target)
+            .timeout(
               Duration(seconds: (args['timeoutSeconds'] as num? ?? 45).toInt()),
               onTimeout: () {},
             );
@@ -221,48 +231,71 @@ class McpService extends ChangeNotifier {
       },
       (args) async => (await _service.probe(
         args['url'] as String,
-        (args['headers'] as Map? ?? const {})
-            .map((k, v) => MapEntry('$k', '$v')),
-      ))
-          .toJson(),
+        (args['headers'] as Map? ?? const {}).map(
+          (k, v) => MapEntry('$k', '$v'),
+        ),
+      )).toJson(),
       required: ['url'],
       readOnly: true,
       openWorld: true,
     );
 
-    void forEach(String name, String description,
-            Future<void> Function(String id) run,
-            {bool destructive = false}) =>
-        tool(name, description, ids, (args) async {
-          final results = <Object?>[];
-          for (final target in (args['ids'] as List).cast<String>()) {
-            try {
-              await run(target);
-              results.add(_service.item(target) == null
+    void forEach(
+      String name,
+      String description,
+      Future<void> Function(String id) run, {
+      bool destructive = false,
+    }) => tool(
+      name,
+      description,
+      ids,
+      (args) async {
+        final results = <Object?>[];
+        for (final target in (args['ids'] as List).cast<String>()) {
+          try {
+            await run(target);
+            results.add(
+              _service.item(target) == null
                   ? {'id': target, 'state': 'removed'}
-                  : _summaryOf(target));
-            } catch (err) {
-              results.add({'id': target, 'error': describeError(err)});
-            }
+                  : _summaryOf(target),
+            );
+          } catch (err) {
+            results.add({'id': target, 'error': describeError(err)});
           }
-          return results;
-        }, required: ['ids'], destructive: destructive);
+        }
+        return results;
+      },
+      required: ['ids'],
+      destructive: destructive,
+    );
 
-    forEach('resume_downloads',
-        'Starts or continues downloads; they queue while all slots are busy.',
-        _service.start);
-    forEach('pause_downloads', 'Pauses downloads, keeping their progress.',
-        _service.pause);
-    forEach('restart_downloads',
-        'Discards the progress of downloads and starts them over.',
-        _service.restart,
-        destructive: true);
     forEach(
-        'remove_downloads',
-        'Takes downloads off the list. Finished files are kept, partial data '
-            'is deleted.',
-        _service.remove,
-        destructive: true);
+      'resume_downloads',
+      'Starts or continues downloads; they queue while all slots are busy.',
+      _service.start,
+    );
+    forEach('pause_downloads', 'Pauses downloads, keeping their progress.', (
+      id,
+    ) async {
+      await _service.pause(id);
+      // Stopping takes a moment; report the result, not the attempt.
+      await _service
+          .whenSettled(id)
+          .timeout(const Duration(seconds: 5), onTimeout: () {});
+    });
+    forEach(
+      'restart_downloads',
+      'Discards the progress of downloads and starts them over.',
+      _service.restart,
+      destructive: true,
+    );
+    forEach(
+      'remove_downloads',
+      'Takes downloads off the list. Finished files are kept, partial data '
+          'is deleted.',
+      _service.remove,
+      destructive: true,
+    );
 
     tool(
       'configure_download',
@@ -286,38 +319,36 @@ class McpService extends ChangeNotifier {
       (_) async => _engineSettings(),
       readOnly: true,
     );
-    tool(
-      'update_settings',
-      'Changes global settings.',
-      _globalProperties,
-      (args) async {
-        await _service.updateSettings(args);
-        return _engineSettings();
-      },
-    );
+    tool('update_settings', 'Changes global settings.', _globalProperties, (
+      args,
+    ) async {
+      await _service.updateSettings(args);
+      return _engineSettings();
+    });
     return server;
   }
 
   Map<String, Object?> _summaryOf(String id) => _summary(
-      (_service.item(id) ?? (throw RequestError('No download with id "$id"')))
-          .info);
+    (_service.item(id) ?? (throw RequestError('No download with id "$id"')))
+        .info,
+  );
 
   static Map<String, Object?> _summary(DownloadInfo info) => {
-        'id': info.id,
-        'filename': info.filename,
-        'state': info.phase.name,
-        'percent': switch (info.progress) {
-          final p? => double.parse((p * 100).toStringAsFixed(1)),
-          null => null,
-        },
-        'downloadedBytes': info.downloadedBytes,
-        'totalBytes': info.totalBytes,
-        if (info.phase.isRunning) 'speed': info.speed,
-        if (info.phase.isRunning) 'etaMs': info.etaMs,
-        if (info.phase == Phase.completed) 'path': _path(info),
-        'error': ?info.error,
-        'url': info.url,
-      };
+    'id': info.id,
+    'filename': info.filename,
+    'state': info.phase.name,
+    'percent': switch (info.progress) {
+      final p? => double.parse((p * 100).toStringAsFixed(1)),
+      null => null,
+    },
+    'downloadedBytes': info.downloadedBytes,
+    'totalBytes': info.totalBytes,
+    if (info.phase.isRunning) 'speed': info.speed,
+    if (info.phase.isRunning) 'etaMs': info.etaMs,
+    if (info.phase == Phase.completed) 'path': _path(info),
+    'error': ?info.error,
+    'url': info.url,
+  };
 
   static String _path(DownloadInfo info) =>
       '${info.config['targetPath']}${Platform.pathSeparator}${info.filename}';
@@ -342,16 +373,16 @@ class McpService extends ChangeNotifier {
   }
 
   Map<String, Object?> _engineSettings() => _redact({
-        for (final e in _service.settings.toJson().entries)
-          if (Settings.engineKeys.contains(e.key)) e.key: e.value,
-      });
+    for (final e in _service.settings.toJson().entries)
+      if (Settings.engineKeys.contains(e.key)) e.key: e.value,
+  });
 
   /// Headers often carry the user's logins, so agents only see their names.
   static Map<String, Object?> _redact(Map<String, Object?> values) => {
-        ...values,
-        if (values['headers'] case final Map headers)
-          'headers': {for (final name in headers.keys) name: '(hidden)'},
-      };
+    ...values,
+    if (values['headers'] case final Map headers)
+      'headers': {for (final name in headers.keys) name: '(hidden)'},
+  };
 }
 
 Map<String, Object?> _nullable(Object? schema) {

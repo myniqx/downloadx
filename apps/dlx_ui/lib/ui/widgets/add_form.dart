@@ -37,8 +37,9 @@ class AddDownloadForm extends StatefulWidget {
 
 class _AddDownloadFormState extends State<AddDownloadForm> {
   late final _url = TextEditingController(text: widget.prefill?.url);
-  late final _name =
-      TextEditingController(text: widget.prefill?.settings['filename'] as String?);
+  late final _name = TextEditingController(
+    text: widget.prefill?.settings['filename'] as String?,
+  );
   late final Map<String, Object?> _own = {...?widget.prefill?.settings}
     ..remove('filename');
 
@@ -107,8 +108,10 @@ class _AddDownloadFormState extends State<AddDownloadForm> {
     ProbeSummary? found;
     String? error;
     try {
-      found = await widget.api
-          .probe(_url.text, (_own['headers'] as Map? ?? const {}).cast());
+      found = await widget.api.probe(
+        _url.text,
+        (_own['headers'] as Map? ?? const {}).cast(),
+      );
     } catch (err) {
       error = describeError(err);
     }
@@ -127,11 +130,13 @@ class _AddDownloadFormState extends State<AddDownloadForm> {
     });
     try {
       final name = _name.text.trim();
-      final added = await widget.api.add(AddRequest(
-        url: _url.text,
-        autoStart: start,
-        settings: {..._own, if (name.isNotEmpty) 'filename': name},
-      ));
+      final added = await widget.api.add(
+        AddRequest(
+          url: _url.text,
+          autoStart: start,
+          settings: {..._own, if (name.isNotEmpty) 'filename': name},
+        ),
+      );
       widget.onAdded(added.id, existed: added.existed);
     } catch (err) {
       if (mounted) setState(() => _error = describeError(err));
@@ -141,16 +146,17 @@ class _AddDownloadFormState extends State<AddDownloadForm> {
   }
 
   void _set(String key, Object? value) => setState(() {
-        value == null ? _own.remove(key) : _own[key] = value;
-        if (key == 'headers') _probe();
-      });
+    value == null ? _own.remove(key) : _own[key] = value;
+    if (key == 'headers') _probe();
+  });
 
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
     final globals = widget.settings.toJson();
     Object? valueOf(String key) =>
-        _own[key] ?? (key == 'headers' ? const <String, String>{} : globals[key]);
+        _own[key] ??
+        (key == 'headers' ? const <String, String>{} : globals[key]);
 
     return CallbackShortcuts(
       bindings: {
@@ -182,7 +188,8 @@ class _AddDownloadFormState extends State<AddDownloadForm> {
                   controller: _name,
                   style: TextSizes.body,
                   decoration: InputDecoration(
-                      hintText: _found?.filename ?? 'Chosen by the server'),
+                    hintText: _found?.filename ?? 'Chosen by the server',
+                  ),
                   onSubmitted: (_) => _submit(start: true),
                 ),
                 const SizedBox(height: Gap.m),
@@ -198,8 +205,9 @@ class _AddDownloadFormState extends State<AddDownloadForm> {
                   child: TextButton.icon(
                     onPressed: () => setState(() => _showMore = !_showMore),
                     icon: Icon(
-                        _showMore ? Icons.expand_less : Icons.expand_more,
-                        size: 18),
+                      _showMore ? Icons.expand_less : Icons.expand_more,
+                      size: 18,
+                    ),
                     label: Text(_showMore ? 'Fewer options' : 'More options'),
                   ),
                 ),
@@ -222,7 +230,9 @@ class _AddDownloadFormState extends State<AddDownloadForm> {
                     maxLines: 3,
                     parse: (s) => s,
                     onCommit: (v) => _set(
-                        'description', '$v'.trim().isEmpty ? null : '$v'.trim()),
+                      'description',
+                      '$v'.trim().isEmpty ? null : '$v'.trim(),
+                    ),
                   ),
                   const SizedBox(height: Gap.l),
                   _label('Your own data'),
@@ -240,7 +250,9 @@ class _AddDownloadFormState extends State<AddDownloadForm> {
             child: Row(
               children: [
                 TextButton(
-                    onPressed: widget.onCancel, child: const Text('Cancel')),
+                  onPressed: widget.onCancel,
+                  child: const Text('Cancel'),
+                ),
                 const Spacer(),
                 OutlinedButton(
                   onPressed: _busy ? null : () => _submit(start: false),
@@ -260,9 +272,9 @@ class _AddDownloadFormState extends State<AddDownloadForm> {
   }
 
   Widget _label(String text) => Padding(
-        padding: const EdgeInsets.only(bottom: 6),
-        child: Text(text, style: TextSizes.body),
-      );
+    padding: const EdgeInsets.only(bottom: 6),
+    child: Text(text, style: TextSizes.body),
+  );
 
   Widget _lookup(DlxColors colors) {
     final found = _found;
@@ -272,19 +284,19 @@ class _AddDownloadFormState extends State<AddDownloadForm> {
               found.isHls
                   ? 'Video stream (HLS)'
                   : found.totalBytes == null
-                      ? 'Unknown size'
-                      : formatBytes(found.totalBytes!),
+                  ? 'Unknown size'
+                  : formatBytes(found.totalBytes!),
               if (!found.isHls)
                 found.acceptsRanges ? 'can be resumed' : "can't be resumed",
               ?found.contentType,
             ].join(' · '),
-            colors.muted
+            colors.muted,
           )
         : _probeError != null
-            ? ('$_probeError', colors.warn)
-            : _probing
-                ? ('Looking it up…', colors.muted)
-                : ('', colors.muted);
+        ? ('$_probeError', colors.warn)
+        : _probing
+        ? ('Looking it up…', colors.muted)
+        : ('', colors.muted);
     return Text(text, style: TextSizes.small.copyWith(color: color));
   }
 }
@@ -295,37 +307,36 @@ Future<void> showAddDialog(
   DownloadService service, {
   AddRequest? prefill,
   required void Function(String id) onAdded,
-}) =>
-    showDialog<void>(
-      context: context,
-      builder: (dialog) => Dialog(
-        clipBehavior: Clip.antiAlias,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 520, maxHeight: 560),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Padding(
-                padding: EdgeInsets.fromLTRB(Gap.l, Gap.l, Gap.l, 0),
-                child: Text('New download', style: TextSizes.title),
-              ),
-              Expanded(
-                child: AddDownloadForm(
-                  api: service,
-                  settings: service.settings,
-                  prefill: prefill,
-                  onCancel: () => Navigator.pop(dialog),
-                  onAdded: (id, {required existed}) {
-                    Navigator.pop(dialog);
-                    onAdded(id);
-                    if (existed) {
-                      notify(context, 'This address is already in your list');
-                    }
-                  },
-                ),
-              ),
-            ],
+}) => showDialog<void>(
+  context: context,
+  builder: (dialog) => Dialog(
+    clipBehavior: Clip.antiAlias,
+    child: ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 520, maxHeight: 560),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Padding(
+            padding: EdgeInsets.fromLTRB(Gap.l, Gap.l, Gap.l, 0),
+            child: Text('New download', style: TextSizes.title),
           ),
-        ),
+          Expanded(
+            child: AddDownloadForm(
+              api: service,
+              settings: service.settings,
+              prefill: prefill,
+              onCancel: () => Navigator.pop(dialog),
+              onAdded: (id, {required existed}) {
+                Navigator.pop(dialog);
+                onAdded(id);
+                if (existed) {
+                  notify(context, 'This address is already in your list');
+                }
+              },
+            ),
+          ),
+        ],
       ),
-    );
+    ),
+  ),
+);

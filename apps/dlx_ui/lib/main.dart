@@ -53,8 +53,11 @@ Future<void> main() async {
     }
   }
 
-  bridge = BridgeServer(service,
-      onOpenWindow: openWindow, onShowApp: window.show);
+  bridge = BridgeServer(
+    service,
+    onOpenWindow: openWindow,
+    onShowApp: window.show,
+  );
   await bridge.start();
   await instance.announce(bridge);
   final mcp = McpService(service);
@@ -69,7 +72,8 @@ Future<void> main() async {
   }
 
   window.interceptClose(
-      () => service.settings.keepRunning ? window.hide() : quit());
+    () => service.settings.keepRunning ? window.hide() : quit(),
+  );
   tray.create(
     onShow: window.show,
     onAdd: () => openWindow(const WindowRequest.add()),
@@ -77,14 +81,16 @@ Future<void> main() async {
     onResumeAll: service.startAll,
     onQuit: quit,
   );
-  runApp(DlxApp(
-    service: service,
-    bridge: bridge,
-    mcp: mcp,
-    onOpenWindow: (id) => openWindow(WindowRequest.show(id)),
-    onQuit: quit,
-    dialogRequests: dialogs.stream,
-  ));
+  runApp(
+    DlxApp(
+      service: service,
+      bridge: bridge,
+      mcp: mcp,
+      onOpenWindow: (id) => openWindow(WindowRequest.show(id)),
+      onQuit: quit,
+      dialogRequests: dialogs.stream,
+    ),
+  );
 }
 
 class DlxApp extends StatelessWidget {
@@ -107,24 +113,24 @@ class DlxApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
-        listenable: service,
-        builder: (context, home) => MaterialApp(
-          title: 'dlx',
-          debugShowCheckedModeBanner: false,
-          theme: lightTheme,
-          darkTheme: darkTheme,
-          themeMode: themeModeOf(service.settings),
-          home: home,
-        ),
-        child: HomeScreen(
-          service: service,
-          bridge: bridge,
-          mcp: mcp,
-          onOpenWindow: onOpenWindow,
-          onQuit: onQuit,
-          dialogRequests: dialogRequests,
-        ),
-      );
+    listenable: service,
+    builder: (context, home) => MaterialApp(
+      title: 'dlx',
+      debugShowCheckedModeBanner: false,
+      theme: lightTheme,
+      darkTheme: darkTheme,
+      themeMode: themeModeOf(service.settings),
+      home: home,
+    ),
+    child: HomeScreen(
+      service: service,
+      bridge: bridge,
+      mcp: mcp,
+      onOpenWindow: onOpenWindow,
+      onQuit: onQuit,
+      dialogRequests: dialogRequests,
+    ),
+  );
 }
 
 Future<String> _supportDir() async {
@@ -150,7 +156,8 @@ Future<String> _downloadsDir() async {
       // Not available here, for example on Linux without xdg-user-dirs.
     }
   }
-  final home = Platform.environment['HOME'] ??
+  final home =
+      Platform.environment['HOME'] ??
       Platform.environment['USERPROFILE'] ??
       Directory.systemTemp.path;
   return '$home${sep}Downloads${sep}dlx';

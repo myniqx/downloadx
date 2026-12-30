@@ -90,12 +90,12 @@ BEGIN
         BLOCK "040904e4"
         BEGIN
             VALUE "CompanyName", "dev.myniqx" "\0"
-            VALUE "FileDescription", "dlx_ui" "\0"
+            VALUE "FileDescription", "dlx" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
             VALUE "InternalName", "dlx_ui" "\0"
             VALUE "LegalCopyright", "Copyright (C) 2026 dev.myniqx. All rights reserved." "\0"
             VALUE "OriginalFilename", "dlx_ui.exe" "\0"
-            VALUE "ProductName", "dlx_ui" "\0"
+            VALUE "ProductName", "dlx" "\0"
             VALUE "ProductVersion", VERSION_AS_STRING "\0"
         END
     END

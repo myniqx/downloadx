@@ -30,18 +30,18 @@ class AddRequest {
   final bool duplicate;
 
   Map<String, Object?> toJson() => {
-        'url': url,
-        'settings': settings,
-        'autoStart': autoStart,
-        'duplicate': duplicate,
-      };
+    'url': url,
+    'settings': settings,
+    'autoStart': autoStart,
+    'duplicate': duplicate,
+  };
 
   factory AddRequest.fromJson(Map<String, dynamic> j) => AddRequest(
-        url: j['url'] as String,
-        settings: (j['settings'] as Map?)?.cast() ?? const {},
-        autoStart: j['autoStart'] as bool? ?? true,
-        duplicate: j['duplicate'] as bool? ?? false,
-      );
+    url: j['url'] as String,
+    settings: (j['settings'] as Map?)?.cast() ?? const {},
+    autoStart: j['autoStart'] as bool? ?? true,
+    duplicate: j['duplicate'] as bool? ?? false,
+  );
 }
 
 /// What a URL turned out to be, before anything is downloaded.
@@ -63,31 +63,31 @@ class ProbeSummary {
   final String finalUrl;
 
   factory ProbeSummary.of(ProbeResult p) => ProbeSummary(
-        filename: p.filename,
-        totalBytes: p.totalSize,
-        acceptsRanges: p.acceptsRanges,
-        contentType: p.contentType,
-        isHls: p.isHls,
-        finalUrl: p.finalUrl,
-      );
+    filename: p.filename,
+    totalBytes: p.totalSize,
+    acceptsRanges: p.acceptsRanges,
+    contentType: p.contentType,
+    isHls: p.isHls,
+    finalUrl: p.finalUrl,
+  );
 
   Map<String, Object?> toJson() => {
-        'filename': filename,
-        'totalBytes': totalBytes,
-        'acceptsRanges': acceptsRanges,
-        'contentType': contentType,
-        'isHls': isHls,
-        'finalUrl': finalUrl,
-      };
+    'filename': filename,
+    'totalBytes': totalBytes,
+    'acceptsRanges': acceptsRanges,
+    'contentType': contentType,
+    'isHls': isHls,
+    'finalUrl': finalUrl,
+  };
 
   factory ProbeSummary.fromJson(Map<String, dynamic> j) => ProbeSummary(
-        filename: j['filename'] as String,
-        totalBytes: j['totalBytes'] as int?,
-        acceptsRanges: j['acceptsRanges'] as bool,
-        contentType: j['contentType'] as String?,
-        isHls: j['isHls'] as bool,
-        finalUrl: j['finalUrl'] as String,
-      );
+    filename: j['filename'] as String,
+    totalBytes: j['totalBytes'] as int?,
+    acceptsRanges: j['acceptsRanges'] as bool,
+    contentType: j['contentType'] as String?,
+    isHls: j['isHls'] as bool,
+    finalUrl: j['finalUrl'] as String,
+  );
 }
 
 typedef LogLine = ({int timestamp, DiagnosticLevel level, String message});
@@ -142,10 +142,12 @@ Map<String, Object?> checkSettings(
   for (final MapEntry(:key, :value) in settings.entries) {
     if (!allowed.contains(key)) {
       throw RequestError(
-          'Unknown setting "$key". Available: ${allowed.join(', ')}');
+        'Unknown setting "$key". Available: ${allowed.join(', ')}',
+      );
     }
     Never bad(String expected) => throw RequestError('$key must be $expected');
-    int integer(int min) => value is num && value >= min && value == value.toInt()
+    int integer(int min) =>
+        value is num && value >= min && value == value.toInt()
         ? value.toInt()
         : bad('a whole number of at least $min');
 
@@ -156,20 +158,28 @@ Map<String, Object?> checkSettings(
             'requestTimeout' => integer(1),
             'speedLimit' || 'maxRetries' || 'retryDelay' => integer(0),
             'retryBackoff' =>
-              value is num && value >= 1 ? value : bad('a number of at least 1'),
-            'chunkMode' => ChunkMode.values.asNameMap()[value] ??
-                bad('one of ${ChunkMode.values.map((m) => m.name).join(', ')}'),
+              value is num && value >= 1
+                  ? value
+                  : bad('a number of at least 1'),
+            'chunkMode' =>
+              ChunkMode.values.asNameMap()[value] ??
+                  bad(
+                    'one of ${ChunkMode.values.map((m) => m.name).join(', ')}',
+                  ),
             'journal' => value is bool ? value : bad('true or false'),
-            'headers' || 'metadata' => value is Map
-                ? value.map((k, v) => MapEntry('$k', '$v'))
-                : bad('an object with text values'),
+            'headers' || 'metadata' =>
+              value is Map
+                  ? value.map((k, v) => MapEntry('$k', '$v'))
+                  : bad('an object with text values'),
             'filename' => value is String ? plainFilename(value) : bad('text'),
-            'targetPath' => value is String && File(value.trim()).isAbsolute
-                ? value.trim()
-                : bad('an absolute path'),
-            _ => value is String && value.trim().isNotEmpty
-                ? value.trim()
-                : bad('text'),
+            'targetPath' =>
+              value is String && File(value.trim()).isAbsolute
+                  ? value.trim()
+                  : bad('an absolute path'),
+            _ =>
+              value is String && value.trim().isNotEmpty
+                  ? value.trim()
+                  : bad('text'),
           };
   }
   return result;

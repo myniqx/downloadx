@@ -82,25 +82,25 @@ class Settings {
   };
 
   Map<String, Object?> toJson() => {
-        'targetPath': targetPath,
-        'maxParallel': maxParallel,
-        'speedLimit': speedLimit,
-        'targetChunkCount': targetChunkCount,
-        'minChunkSize': minChunkSize,
-        'chunkMode': chunkMode.name,
-        'maxRetries': maxRetries,
-        'retryDelay': retryDelay,
-        'retryBackoff': retryBackoff,
-        'requestTimeout': requestTimeout,
-        'journal': journal,
-        'headers': headers,
-        'themeMode': themeMode.name,
-        'keepRunning': keepRunning,
-        'browserMonitor': browserMonitor,
-        'fileTypes': fileTypes,
-        'mcpEnabled': mcpEnabled,
-        'mcpToken': mcpToken,
-      };
+    'targetPath': targetPath,
+    'maxParallel': maxParallel,
+    'speedLimit': speedLimit,
+    'targetChunkCount': targetChunkCount,
+    'minChunkSize': minChunkSize,
+    'chunkMode': chunkMode.name,
+    'maxRetries': maxRetries,
+    'retryDelay': retryDelay,
+    'retryBackoff': retryBackoff,
+    'requestTimeout': requestTimeout,
+    'journal': journal,
+    'headers': headers,
+    'themeMode': themeMode.name,
+    'keepRunning': keepRunning,
+    'browserMonitor': browserMonitor,
+    'fileTypes': fileTypes,
+    'mcpEnabled': mcpEnabled,
+    'mcpToken': mcpToken,
+  };
 
   /// Copy with some values replaced, by name.
   Settings merge(Map<String, Object?> changes) =>
@@ -108,7 +108,10 @@ class Settings {
 
   /// Unusable values fall back one by one, so a damaged or older file never
   /// costs the user the rest of their settings.
-  factory Settings.fromJson(Map<String, Object?> j, {required Settings fallback}) {
+  factory Settings.fromJson(
+    Map<String, Object?> j, {
+    required Settings fallback,
+  }) {
     int number(String key, int fallback, {int min = 0}) {
       final v = j[key];
       return v is num && v >= min ? v.toInt() : fallback;
@@ -127,14 +130,18 @@ class Settings {
       targetPath: targetPath.isEmpty ? fallback.targetPath : targetPath,
       maxParallel: number('maxParallel', fallback.maxParallel, min: 1),
       speedLimit: number('speedLimit', fallback.speedLimit),
-      targetChunkCount:
-          number('targetChunkCount', fallback.targetChunkCount, min: 1),
+      targetChunkCount: number(
+        'targetChunkCount',
+        fallback.targetChunkCount,
+        min: 1,
+      ),
       minChunkSize: number('minChunkSize', fallback.minChunkSize, min: 1),
       chunkMode: byName(ChunkMode.values, 'chunkMode', fallback.chunkMode),
       maxRetries: number('maxRetries', fallback.maxRetries),
       retryDelay: number('retryDelay', fallback.retryDelay),
-      retryBackoff:
-          backoff is num && backoff >= 1 ? backoff : fallback.retryBackoff,
+      retryBackoff: backoff is num && backoff >= 1
+          ? backoff
+          : fallback.retryBackoff,
       requestTimeout: number('requestTimeout', fallback.requestTimeout, min: 1),
       journal: value('journal', fallback.journal),
       headers: headers is Map
@@ -153,8 +160,7 @@ class Settings {
     );
   }
 
-  Settings defaults() =>
-      Settings(targetPath: targetPath, mcpToken: mcpToken);
+  Settings defaults() => Settings(targetPath: targetPath, mcpToken: mcpToken);
 }
 
 /// A random secret for local connections.
