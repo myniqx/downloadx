@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show HttpDate;
 import 'dart:math';
 
 import 'constants.dart';
@@ -11,9 +12,18 @@ class HttpStatusError implements Exception {
   final String statusText;
   final String message;
 
+  /// Delay requested by the server through `Retry-After`, in ms.
+  final int? retryAfterMs;
+
   /// Creates an [HttpStatusError] for the given [status] and [statusText].
-  HttpStatusError(this.status, this.statusText, [String? message])
+  HttpStatusError(this.status, this.statusText,
+      [String? message, this.retryAfterMs])
       : message = message ?? 'HTTP $status $statusText';
+
+  /// Creates an [HttpStatusError] describing [res].
+  HttpStatusError.from(FetchResponse res, [String? message])
+      : this(res.status, res.statusText, message,
+            parseRetryAfter(res.headers.get('retry-after')));
 
   @override
   String toString() => message;
@@ -28,6 +38,42 @@ class RangeNotHonoredError extends HttpStatusError {
   RangeNotHonoredError()
       : super(
             200, 'OK', 'Server ignored Range header (HTTP 200 instead of 206)');
+}
+
+/// Thrown when a sized request is answered with a `Content-Encoding`: neither
+/// sizes nor offsets of the original file can be trusted then.
+class ContentEncodedError extends HttpStatusError {
+  /// Creates a [ContentEncodedError] for the given [encoding].
+  ContentEncodedError(int status, String encoding)
+      : super(status, 'OK',
+            'Server applied Content-Encoding "$encoding" to a sized request');
+}
+
+/// The connection closed cleanly before the promised number of bytes arrived.
+class IncompleteBodyError implements Exception {
+  final String message;
+
+  /// Creates an [IncompleteBodyError].
+  IncompleteBodyError(int received, int expected)
+      : message =
+            'connection closed early: received $received of $expected bytes';
+
+  @override
+  String toString() => message;
+}
+
+/// Parses `Retry-After` (delta seconds or an HTTP date) into milliseconds.
+int? parseRetryAfter(String? value, {DateTime Function()? now}) {
+  if (value == null) return null;
+  final trimmed = value.trim();
+  if (RegExp(r'^\d+$').hasMatch(trimmed)) return int.parse(trimmed) * 1000;
+  try {
+    final wait =
+        HttpDate.parse(trimmed).difference((now ?? DateTime.now)());
+    return max(0, wait.inMilliseconds);
+  } catch (_) {
+    return null;
+  }
 }
 
 /// Passed to [RetryOptions.onRetry] before each retry.
@@ -68,6 +114,10 @@ class RetryOptions {
   /// Observer invoked before each retry; useful for logging / events.
   final void Function(RetryInfo info)? onRetry;
 
+  /// Asked after each transient failure. Returning true restores the full retry
+  /// budget, so a long transfer isn't killed by a few unrelated drops.
+  final bool Function()? madeProgress;
+
   /// Jitter source — overridable for deterministic tests.
   final Random? random;
 
@@ -79,6 +129,7 @@ class RetryOptions {
     this.signal,
     this.sleep,
     this.onRetry,
+    this.madeProgress,
     this.random,
   });
 }
@@ -104,8 +155,12 @@ Future<T> withRetry<T>(
     try {
       return await execute(attempt);
     } catch (err) {
-      if (!_isRetryable(err) || attempt >= options.maxRetries) rethrow;
-      final delayMs = _computeDelay(options, attempt, rng);
+      if (!_isRetryable(err)) rethrow;
+      if (options.madeProgress?.call() ?? false) attempt = 0;
+      if (attempt >= options.maxRetries) rethrow;
+      final requested = err is HttpStatusError ? (err.retryAfterMs ?? 0) : 0;
+      final delayMs = max(_computeDelay(options, attempt, rng),
+          min(requested, maxRetryAfterMs));
       options.onRetry
           ?.call(RetryInfo(attempt: attempt + 1, delayMs: delayMs, error: err));
       await sleep(delayMs, options.signal);

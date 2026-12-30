@@ -43,6 +43,11 @@ const Map<String, String> keyLogs = {
 
   'finalize.size-mismatch': 'Size mismatch — expected {expected} bytes, found {actual}',
   'finalize.completed':     'File finalized: {path}',
+  'finalize.renamed':       'Target {wanted} already exists — saved as {filename}',
+
+  'resource.changed':  'Remote file changed — restarting from scratch',
+  'link.refresh':      'Download link was rejected — requesting a fresh one',
+  'encoding.fallback': 'Server compressed the response — restarting as single-chunk download',
 
   'range.fallback': 'Server ignored Range header — restarting as single-chunk download',
 };

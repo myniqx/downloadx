@@ -1,5 +1,8 @@
+import 'files.dart';
 import 'io.dart';
 import 'io_fetch.dart';
+import 'request.dart';
+import 'retry.dart';
 import 'types.dart';
 
 /// Options for [probeUrl].
@@ -16,6 +19,9 @@ class ProbeOptions {
   /// Cancellation token; fires abort into the in-flight probe request.
   final CancelToken? signal;
 
+  /// Gives up on a request that produced no response for this long.
+  final int? timeoutMs;
+
   /// Optional filename override; takes precedence over inference.
   final String? filenameHint;
 
@@ -25,6 +31,7 @@ class ProbeOptions {
     required this.url,
     this.headers,
     this.signal,
+    this.timeoutMs,
     this.filenameHint,
   });
 }
@@ -35,11 +42,25 @@ class ProbeOptions {
 ///   1. Try a HEAD request (cheap, many CDNs answer correctly).
 ///   2. If HEAD fails / lacks size, fall back to a `Range: bytes=0-0` GET,
 ///      which every range-capable server understands.
-///   3. The GET body is not consumed — we only need headers.
+///   3. When HEAD gives a size but no `Accept-Ranges`, the same GET decides
+///      whether ranges work — many servers support them without saying so.
+///   4. The GET body is not consumed — we only need headers.
 Future<ProbeResult> probeUrl(ProbeOptions opts) async {
   final headResult = await _tryHead(opts);
   if (headResult != null && headResult.usable) {
-    return _finalize(opts, headResult);
+    final result = _finalize(opts, headResult);
+    if (!headResult.rangesUndeclared ||
+        result.isHls ||
+        result.totalSize == 0) {
+      return result;
+    }
+    var acceptsRanges = false;
+    try {
+      acceptsRanges = (await _tryRangeGet(opts)).acceptsRanges;
+    } catch (_) {
+      _throwIfCancelled(opts);
+    }
+    return result.copyWith(acceptsRanges: acceptsRanges);
   }
   final rangeResult = await _tryRangeGet(opts);
   return _finalize(opts, rangeResult);
@@ -50,6 +71,9 @@ class _ProbeRaw {
   String finalUrl;
   int? totalSize;
   bool acceptsRanges;
+
+  /// The response had no `Accept-Ranges` header at all.
+  final bool rangesUndeclared;
   String? etag;
   String? lastModified;
   String? contentType;
@@ -60,6 +84,7 @@ class _ProbeRaw {
     required this.finalUrl,
     required this.totalSize,
     required this.acceptsRanges,
+    required this.rangesUndeclared,
     required this.etag,
     required this.lastModified,
     required this.contentType,
@@ -70,12 +95,8 @@ class _ProbeRaw {
 
 Future<_ProbeRaw?> _tryHead(ProbeOptions opts) async {
   try {
-    final init = FetchInit(
-      method: 'HEAD',
-      headers: {...?opts.headers},
-      signal: opts.signal,
-    );
-    final res = await opts.fetch(opts.url, init);
+    final res = await _request(opts, 'HEAD');
+    releaseBody(res);
     if (!res.ok) {
       final raw = _extract(opts.url, res);
       raw.usable = false;
@@ -87,39 +108,64 @@ Future<_ProbeRaw?> _tryHead(ProbeOptions opts) async {
     raw.usable = raw.totalSize != null;
     return raw;
   } catch (_) {
+    // A pause or cancel must not fall through to the GET.
+    _throwIfCancelled(opts);
     return null;
   }
 }
 
+void _throwIfCancelled(ProbeOptions opts) {
+  final signal = opts.signal;
+  if (signal != null && signal.isCancelled) throw signal.reason;
+}
+
+Future<FetchResponse> _request(ProbeOptions opts, String method,
+        [Map<String, String> extra = const {}]) =>
+    withTimeout(
+      (signal, _) => opts.fetch(
+          opts.url,
+          FetchInit(
+            method: method,
+            // Compressed responses have a size and offsets we can't use.
+            headers: {'Accept-Encoding': 'identity', ...?opts.headers, ...extra},
+            signal: signal,
+          )),
+      signal: opts.signal,
+      timeoutMs: opts.timeoutMs,
+      onLate: releaseBody,
+    );
+
 Future<_ProbeRaw> _tryRangeGet(ProbeOptions opts) async {
-  final init = FetchInit(
-    method: 'GET',
-    headers: {...?opts.headers, 'Range': 'bytes=0-0'},
-    signal: opts.signal,
-  );
-  final res = await opts.fetch(opts.url, init);
-  // Drain the body so the connection can be reused without buffering it all.
-  final body = res.body;
-  if (body != null) {
-    try {
-      await body.listen(null).cancel();
-    } catch (_) {
-      /* ignore */
-    }
-  }
+  final res = await _request(opts, 'GET', {'Range': 'bytes=0-0'});
+  // Only the headers matter; don't let the body buffer.
+  releaseBody(res);
   // Refuse to produce a result for failed responses. 416 is special: the
   // server rejected our range but the resource is reachable, so treat it as
   // "no range support" rather than a hard failure.
   if (!res.ok && res.status != 206 && res.status != 416) {
-    throw Exception('probe: HTTP ${res.status} ${res.statusText}');
+    throw HttpStatusError.from(
+        res, 'probe: HTTP ${res.status} ${res.statusText}');
   }
   final raw = _extract(opts.url, res);
-  raw.acceptsRanges = raw.acceptsRanges || res.status == 206;
+  // The answer to an actual Range request beats whatever the header claims.
+  raw.acceptsRanges = res.status == 206 && !_isEncoded(res);
+  // The body of a 416 is an error page; only `Content-Range: bytes */N` tells
+  // the size.
+  if (res.status == 416) {
+    raw.totalSize =
+        _parseContentRangeTotal(res.headers.get('content-range') ?? '');
+  }
   raw.usable = true;
   return raw;
 }
 
+bool _isEncoded(FetchResponse res) {
+  final encoding = res.headers.get('content-encoding');
+  return encoding != null && encoding.toLowerCase() != 'identity';
+}
+
 _ProbeRaw _extract(String url, FetchResponse res) {
+  final encoded = _isEncoded(res);
   final contentLength = _parseIntHeader(res.headers.get('content-length'));
   final contentRange = res.headers.get('content-range');
   final totalSize = contentRange != null
@@ -134,8 +180,10 @@ _ProbeRaw _extract(String url, FetchResponse res) {
     status: res.status,
     // Post-redirect URL when exposed — chunk requests then skip the redirect.
     finalUrl: (resUrl != null && resUrl.isNotEmpty) ? resUrl : url,
-    totalSize: totalSize,
-    acceptsRanges: acceptsRanges,
+    // An encoded response has no usable size.
+    totalSize: encoded ? null : totalSize,
+    acceptsRanges: acceptsRanges && !encoded,
+    rangesUndeclared: acceptRanges == null,
     etag: res.headers.get('etag'),
     lastModified: res.headers.get('last-modified'),
     contentType: res.headers.get('content-type'),
@@ -185,6 +233,7 @@ int? _parseContentRangeTotal(String value) {
 }
 
 /// Extracts filename from `Content-Disposition`, honouring RFC 5987 `filename*`.
+/// The result is a plain name: path components sent by the server are dropped.
 String? filenameFromDisposition(String? value) {
   if (value == null) return null;
   // RFC 5987: filename*=UTF-8''encoded — takes precedence.
@@ -194,7 +243,8 @@ String? filenameFromDisposition(String? value) {
   final starGroup = star?.group(1);
   if (starGroup != null && starGroup.isNotEmpty) {
     try {
-      return Uri.decodeComponent(starGroup.trim());
+      final decoded = sanitizeFilename(Uri.decodeComponent(starGroup.trim()));
+      if (decoded != null) return decoded;
     } catch (_) {
       /* fall through */
     }
@@ -203,8 +253,7 @@ String? filenameFromDisposition(String? value) {
       RegExp(r'filename\s*=\s*("([^"]+)"|([^;]+))', caseSensitive: false)
           .firstMatch(value);
   final picked = plain?.group(2) ?? plain?.group(3);
-  if (picked == null) return null;
-  return picked.trim();
+  return picked == null ? null : sanitizeFilename(picked);
 }
 
 /// Last path segment of the URL, URL-decoded. Returns null if not derivable.
@@ -214,7 +263,8 @@ String? filenameFromUrl(String url) {
     final segments = parsed.pathSegments.where((s) => s.isNotEmpty).toList();
     if (segments.isEmpty) return null;
     final last = segments.last;
-    return Uri.decodeComponent(last);
+    // `pathSegments` is already decoded.
+    return sanitizeFilename(last);
   } catch (_) {
     return null;
   }

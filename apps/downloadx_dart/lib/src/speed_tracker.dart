@@ -48,7 +48,11 @@ class SpeedTracker {
   }
 
   /// Bytes per second measured between the last two samples.
-  double get instantSpeed => _lastInstantSpeed;
+  double get instantSpeed {
+    // A reading older than the window says nothing about the current speed.
+    final last = _lastSampleAt;
+    return last == null || _now() - last > windowMs ? 0 : _lastInstantSpeed;
+  }
 
   /// Bytes per second averaged across the configured window.
   double get windowedSpeed {
@@ -117,6 +121,9 @@ class AggregateSpeed {
 
   /// Removes the tracker registered under [id].
   void remove(String id) => _children.remove(id);
+
+  /// Removes all trackers.
+  void clear() => _children.clear();
 
   /// Sum of instant speeds across all registered trackers (bytes/sec).
   double get totalSpeed {

@@ -52,6 +52,15 @@ const int unknownSizeLength = 9007199254740991; // 2^53 - 1
 /// its current request and retries it from the bytes already written.
 const int stallRecoveryMs = 15000;
 
+/// Interval of progress events and stall checks while chunks are running.
+const int progressIntervalMs = 500;
+
+/// Every how many progress intervals the meta sidecar is saved (2 s).
+const int persistEveryTicks = 4;
+
+/// Upper bound for a server-requested `Retry-After` delay.
+const int maxRetryAfterMs = 5 * 60 * 1000;
+
 /// Threshold ratios used by the chunk-quality classifier.
 ///
 /// A chunk is `poor` when its windowed speed is below [qualityPoorRatio] × the

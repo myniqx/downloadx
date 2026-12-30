@@ -80,7 +80,8 @@ MetaFile createMeta({
 MetaFile applyProbeToMeta(
     MetaFile meta, ProbeResult probe, List<ChunkSnapshot> chunks) {
   meta.finalUrl = probe.finalUrl;
-  meta.filename = probe.filename;
+  // A name chosen earlier (by the user or a previous probe) stays.
+  meta.filename ??= probe.filename;
   meta.totalSize = probe.totalSize;
   meta.acceptsRanges = probe.acceptsRanges;
   meta.etag = probe.etag;
@@ -241,6 +242,10 @@ MetaFile _validate(dynamic value) {
   _assertNullableString(v, 'targetPath');
   final minChunkSize = v['minChunkSize'];
   final journal = v['journal'];
+  final chunkMode = v['chunkMode'];
+  final maxRetries = v['maxRetries'];
+  final retryDelay = v['retryDelay'];
+  final retryBackoff = v['retryBackoff'];
   final isHls = v['isHls'];
   final description = v['description'];
   final metadata = v['metadata'];
@@ -269,11 +274,22 @@ MetaFile _validate(dynamic value) {
     targetPath: v['targetPath'] as String?,
     minChunkSize: minChunkSize is num ? minChunkSize.toInt() : null,
     journal: journal is bool ? journal : null,
+    chunkMode: chunkMode is String ? _parseChunkMode(chunkMode) : null,
+    maxRetries: maxRetries is num ? maxRetries.toInt() : null,
+    retryDelay: retryDelay is num ? retryDelay.toInt() : null,
+    retryBackoff: retryBackoff is num ? retryBackoff : null,
     isHls: isHls is bool ? isHls : false,
     description: description is String ? description : null,
     metadata: _asStringMap(metadata),
     headers: _asStringMap(headers),
   );
+}
+
+ChunkMode? _parseChunkMode(String name) {
+  for (final mode in ChunkMode.values) {
+    if (mode.name == name) return mode;
+  }
+  return null;
 }
 
 /// Returns a `Map<String, String>` when [value] is a plain map whose values are
@@ -313,6 +329,9 @@ ChunkSnapshot _validateChunk(dynamic value, int index) {
   }
   if (c.containsKey('durationSec') && c['durationSec'] != null && c['durationSec'] is! num) {
     throw FormatException('meta: chunk[$index].durationSec must be number');
+  }
+  if (c['remoteOffset'] != null && c['remoteOffset'] is! num) {
+    throw FormatException('meta: chunk[$index].remoteOffset must be number');
   }
   return ChunkSnapshot.fromJson(c);
 }
