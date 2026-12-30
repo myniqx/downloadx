@@ -10,10 +10,22 @@ export interface HlsMasterPlaylist {
   streams: HlsStream[];
 }
 
+export interface HlsByteRange {
+  offset: number;
+  length: number;
+}
+
+export interface HlsInitSection {
+  uri: string;
+  byteRange: HlsByteRange | null;
+}
+
 export interface HlsSegment {
   uri: string;
   durationSec: number;
-  byteRange: { offset: number; length: number } | null;
+  byteRange: HlsByteRange | null;
+  /** Initialization section (#EXT-X-MAP) this segment depends on. */
+  map?: HlsInitSection | null;
 }
 
 export interface HlsMediaPlaylist {
@@ -22,4 +34,6 @@ export interface HlsMediaPlaylist {
   targetDuration: number;
   /** True when #EXT-X-ENDLIST is absent — live stream, not supported. */
   isLive: boolean;
+  /** METHOD of the first #EXT-X-KEY that encrypts segments, if any. */
+  encryption?: string | null;
 }

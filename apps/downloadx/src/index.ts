@@ -3,7 +3,15 @@ export { Download } from './download.js';
 export { Chunk } from './chunk.js';
 export { TypedEventEmitter } from './events.js';
 export { APP_NAME, DEFAULT_CONFIG, META_EXT, META_SCHEMA_VERSION, TEMP_EXT } from './constants.js';
-export { HttpStatusError, RangeNotHonoredError } from './retry.js';
+export {
+  ContentEncodedError,
+  HttpStatusError,
+  IncompleteBodyError,
+  RangeNotHonoredError,
+  withRetry,
+} from './retry.js';
+export type { RetryInfo, RetryOptions } from './retry.js';
+export { sanitizeFilename } from './files.js';
 export { SpeedTracker, AggregateSpeed } from './speedTracker.js';
 export { Throttle } from './throttle.js';
 export { planChunks, findSplitCandidate } from './chunkScheduler.js';
@@ -20,6 +28,7 @@ export {
   deleteMeta,
   updateMeta,
   canResumeAgainst,
+  dehydrateState,
   metaPath,
 } from './meta.js';
 

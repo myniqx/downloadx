@@ -43,6 +43,12 @@ export const UNKNOWN_SIZE_LENGTH = Number.MAX_SAFE_INTEGER;
  */
 export const STALL_RECOVERY_MS = 15_000;
 
+/** Minimum gap between two progress saves while chunks are running. */
+export const PROGRESS_PERSIST_MS = 2_000;
+
+/** Upper bound for a server-requested `Retry-After` delay. */
+export const MAX_RETRY_AFTER_MS = 5 * 60_000;
+
 /**
  * Threshold ratios used by the chunk-quality classifier.
  *

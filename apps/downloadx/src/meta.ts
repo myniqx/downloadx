@@ -76,6 +76,10 @@ export function createEmptyMeta(input: CreateEmptyMetaInput): MetaFile {
     targetPath: null,
     minChunkSize: null,
     journal: null,
+    chunkMode: null,
+    maxRetries: null,
+    retryDelay: null,
+    retryBackoff: null,
     isHls: false,
     description: null,
     metadata: null,
@@ -108,7 +112,8 @@ export function applyProbeToMeta(
   chunks: ChunkSnapshot[],
 ): MetaFile {
   meta.finalUrl = probe.finalUrl;
-  meta.filename = probe.filename;
+  // A name chosen earlier (by the user or a previous probe) stays.
+  meta.filename ??= probe.filename;
   meta.totalSize = probe.totalSize;
   meta.acceptsRanges = probe.acceptsRanges;
   meta.etag = probe.etag;
@@ -313,6 +318,7 @@ function validate(value: unknown): MetaFile {
   assertNullableString(v, 'targetPath');
   const minChunkSize = 'minChunkSize' in v ? v['minChunkSize'] : null;
   const journal = 'journal' in v ? v['journal'] : null;
+  const chunkMode = v['chunkMode'];
   const isHls = 'isHls' in v ? v['isHls'] : false;
   const description = 'description' in v ? v['description'] : null;
   const metadata = 'metadata' in v ? v['metadata'] : null;
@@ -322,11 +328,21 @@ function validate(value: unknown): MetaFile {
     chunks,
     minChunkSize: typeof minChunkSize === 'number' ? minChunkSize : null,
     journal: typeof journal === 'boolean' ? journal : null,
+    chunkMode:
+      chunkMode === 'auto' || chunkMode === 'single' || chunkMode === 'fixed' ? chunkMode : null,
+    maxRetries: optionalNumber(v['maxRetries']),
+    retryDelay: optionalNumber(v['retryDelay']),
+    retryBackoff: optionalNumber(v['retryBackoff']),
     isHls: typeof isHls === 'boolean' ? isHls : false,
     description: typeof description === 'string' ? description : null,
     metadata: isStringRecord(metadata) ? metadata : null,
     headers: isStringRecord(headers) ? headers : null,
   };
+}
+
+/** Fields added after schema v3 shipped: absent or malformed means "not set". */
+function optionalNumber(value: unknown): number | null {
+  return typeof value === 'number' ? value : null;
 }
 
 function validateChunk(value: unknown, index: number): ChunkSnapshot {
@@ -358,6 +374,9 @@ function validateChunk(value: unknown, index: number): ChunkSnapshot {
   }
   if ('durationSec' in c && c['durationSec'] !== undefined && typeof c['durationSec'] !== 'number') {
     throw new Error(`meta: chunk[${index}].durationSec must be number`);
+  }
+  if (c['remoteOffset'] !== undefined && typeof c['remoteOffset'] !== 'number') {
+    throw new Error(`meta: chunk[${index}].remoteOffset must be number`);
   }
   return value as ChunkSnapshot;
 }

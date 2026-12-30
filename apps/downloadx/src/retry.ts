@@ -1,4 +1,6 @@
-import { NON_RETRYABLE_STATUS, RETRYABLE_STATUS } from './constants.js';
+import { MAX_RETRY_AFTER_MS, NON_RETRYABLE_STATUS, RETRYABLE_STATUS } from './constants.js';
+import { toAbortError } from './request.js';
+import type { FetchResponse } from './types.js';
 
 export interface RetryOptions {
   maxRetries: number;
@@ -12,6 +14,11 @@ export interface RetryOptions {
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   /** Observer invoked before each retry; useful for logging / events. */
   onRetry?: (info: RetryInfo) => void;
+  /**
+   * Asked after each transient failure. Returning true restores the full retry
+   * budget, so a long transfer isn't killed by a few unrelated drops.
+   */
+  madeProgress?: () => boolean;
 }
 
 export interface RetryInfo {
@@ -30,10 +37,33 @@ export class HttpStatusError extends Error {
     public readonly status: number,
     public readonly statusText: string,
     message?: string,
+    /** Delay requested by the server through `Retry-After`. */
+    public readonly retryAfterMs?: number,
   ) {
     super(message ?? `HTTP ${status} ${statusText}`);
     this.name = 'HttpStatusError';
   }
+
+  static from(res: FetchResponse, message?: string): HttpStatusError {
+    return new HttpStatusError(
+      res.status,
+      res.statusText,
+      message,
+      parseRetryAfter(res.headers.get('retry-after')),
+    );
+  }
+}
+
+/** Parses `Retry-After` (delta seconds or an HTTP date) into milliseconds. */
+export function parseRetryAfter(
+  value: string | null,
+  now: () => number = Date.now,
+): number | undefined {
+  if (value === null) return undefined;
+  const trimmed = value.trim();
+  if (/^\d+$/.test(trimmed)) return Number(trimmed) * 1000;
+  const at = Date.parse(trimmed);
+  return Number.isNaN(at) ? undefined : Math.max(0, at - now());
 }
 
 /**
@@ -46,6 +76,25 @@ export class RangeNotHonoredError extends HttpStatusError {
   constructor() {
     super(200, 'OK', 'Server ignored Range header (HTTP 200 instead of 206)');
     this.name = 'RangeNotHonoredError';
+  }
+}
+
+/**
+ * Thrown when a sized request is answered with a `Content-Encoding`. `fetch`
+ * hands us decoded bytes, so neither sizes nor offsets can be trusted.
+ */
+export class ContentEncodedError extends HttpStatusError {
+  constructor(status: number, encoding: string) {
+    super(status, 'OK', `Server applied Content-Encoding "${encoding}" to a sized request`);
+    this.name = 'ContentEncodedError';
+  }
+}
+
+/** The connection closed cleanly before the promised number of bytes arrived. */
+export class IncompleteBodyError extends Error {
+  constructor(received: number, expected: number) {
+    super(`connection closed early: received ${received} of ${expected} bytes`);
+    this.name = 'IncompleteBodyError';
   }
 }
 
@@ -64,7 +113,6 @@ export async function withRetry<T>(
 ): Promise<T> {
   const sleep = options.sleep ?? defaultSleep;
   let attempt = 0;
-  let lastError: unknown;
 
   while (true) {
     if (options.signal?.aborted) {
@@ -73,19 +121,19 @@ export async function withRetry<T>(
     try {
       return await execute(attempt);
     } catch (err) {
-      lastError = err;
-      if (!isRetryable(err) || attempt >= options.maxRetries) throw err;
-      const delayMs = computeDelay(options, attempt);
+      if (!isRetryable(err)) throw err;
+      if (options.madeProgress?.() === true) attempt = 0;
+      if (attempt >= options.maxRetries) throw err;
+      const requested = err instanceof HttpStatusError ? (err.retryAfterMs ?? 0) : 0;
+      const delayMs = Math.max(
+        computeDelay(options, attempt),
+        Math.min(requested, MAX_RETRY_AFTER_MS),
+      );
       options.onRetry?.({ attempt: attempt + 1, delayMs, error: err });
       await sleep(delayMs, options.signal);
       attempt += 1;
     }
   }
-
-  // Unreachable — the loop either returns or throws. Keeping a guard for the
-  // type system in case the infinite-loop analysis is defeated.
-  // eslint-disable-next-line @typescript-eslint/no-unreachable
-  throw lastError;
 }
 
 function computeDelay(options: RetryOptions, attempt: number): number {
@@ -116,13 +164,6 @@ function isAbortError(err: unknown): boolean {
     if (err.name === 'AbortError') return true;
   }
   return false;
-}
-
-function toAbortError(reason: unknown): Error {
-  if (reason instanceof Error) return reason;
-  const err = new Error('Aborted');
-  err.name = 'AbortError';
-  return err;
 }
 
 function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {

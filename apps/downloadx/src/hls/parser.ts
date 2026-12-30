@@ -1,4 +1,11 @@
-import type { HlsMasterPlaylist, HlsMediaPlaylist, HlsSegment, HlsStream } from './types.js';
+import type {
+  HlsByteRange,
+  HlsInitSection,
+  HlsMasterPlaylist,
+  HlsMediaPlaylist,
+  HlsSegment,
+  HlsStream,
+} from './types.js';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -13,11 +20,19 @@ function attrMap(attrLine: string): Map<string, string> {
   const map = new Map<string, string>();
   // Matches KEY=VALUE or KEY="VALUE WITH SPACES"
   const re = /([A-Z0-9_-]+)=("(?:[^"\\]|\\.)*"|[^,]+)/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(attrLine)) !== null) {
-    map.set(m[1]!, m[2]!.replace(/^"|"$/g, ''));
+  for (const [, key = '', value = ''] of attrLine.matchAll(re)) {
+    map.set(key, value.replaceAll(/^"|"$/g, ''));
   }
   return map;
+}
+
+/** Parses `<length>[@<offset>]`; without an offset the range starts at `next`. */
+function parseByteRange(value: string, next: number): HlsByteRange {
+  const [length = '', offset] = value.split('@');
+  return {
+    length: Number.parseInt(length, 10),
+    offset: offset === undefined ? next : Number.parseInt(offset, 10),
+  };
 }
 
 function isMasterPlaylist(text: string): boolean {
@@ -67,9 +82,12 @@ export function parseMediaPlaylist(text: string, baseUrl: string): HlsMediaPlayl
   let targetDuration = 0;
   let totalDurationSec = 0;
   let isLive = true;
-  let pendingDuration = 0;
-  let pendingByteRange: { offset: number; length: number } | null = null;
+  // Null until an #EXTINF was seen; 0 is a valid duration.
+  let pendingDuration: number | null = null;
+  let pendingByteRange: HlsByteRange | null = null;
   let byteRangeOffset = 0;
+  let map: HlsInitSection | null = null;
+  let encryption: string | null = null;
 
   for (const raw of lines) {
     const line = raw.trim();
@@ -90,37 +108,55 @@ export function parseMediaPlaylist(text: string, baseUrl: string): HlsMediaPlayl
     if (line.startsWith('#EXTINF:')) {
       // #EXTINF:<duration>[,<title>]
       const val = line.slice('#EXTINF:'.length).split(',')[0] ?? '0';
-      pendingDuration = parseFloat(val);
+      const duration = Number.parseFloat(val);
+      pendingDuration = Number.isFinite(duration) ? duration : 0;
       continue;
     }
 
     if (line.startsWith('#EXT-X-BYTERANGE:')) {
       // #EXT-X-BYTERANGE:<length>[@<offset>]
-      const val = line.slice('#EXT-X-BYTERANGE:'.length);
-      const [lenStr, offStr] = val.split('@');
-      const length = parseInt(lenStr!, 10);
-      const offset = offStr !== undefined ? parseInt(offStr, 10) : byteRangeOffset;
-      pendingByteRange = { length, offset };
-      byteRangeOffset = offset + length;
+      pendingByteRange = parseByteRange(line.slice('#EXT-X-BYTERANGE:'.length), byteRangeOffset);
+      byteRangeOffset = pendingByteRange.offset + pendingByteRange.length;
+      continue;
+    }
+
+    if (line.startsWith('#EXT-X-MAP:')) {
+      const attrs = attrMap(line.slice('#EXT-X-MAP:'.length));
+      const uri = attrs.get('URI');
+      const range = attrs.get('BYTERANGE');
+      map =
+        uri === undefined
+          ? null
+          : {
+              uri: resolveUrl(baseUrl, uri),
+              byteRange: range === undefined ? null : parseByteRange(range, 0),
+            };
+      continue;
+    }
+
+    if (line.startsWith('#EXT-X-KEY:')) {
+      const method = attrMap(line.slice('#EXT-X-KEY:'.length)).get('METHOD') ?? 'NONE';
+      if (method !== 'NONE') encryption ??= method;
       continue;
     }
 
     if (line.startsWith('#')) continue; // unknown tag
 
     // URI line
-    if (pendingDuration > 0) {
+    if (pendingDuration !== null) {
       segments.push({
         uri: resolveUrl(baseUrl, line),
         durationSec: pendingDuration,
         byteRange: pendingByteRange,
+        map,
       });
       totalDurationSec += pendingDuration;
-      pendingDuration = 0;
+      pendingDuration = null;
       pendingByteRange = null;
     }
   }
 
-  return { segments, totalDurationSec, targetDuration, isLive };
+  return { segments, totalDurationSec, targetDuration, isLive, encryption };
 }
 
 // ---------------------------------------------------------------------------

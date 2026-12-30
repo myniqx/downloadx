@@ -3,7 +3,8 @@ tests/
 coverage/
 tsconfig.json
 tsconfig.test.json
-tsup.config.ts
+tsdown.config.ts
+.oxlintrc.json
 vitest.config.ts
 .gitignore
 *.tsbuildinfo

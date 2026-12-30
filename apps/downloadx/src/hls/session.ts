@@ -1,7 +1,9 @@
-import path from 'node:path';
+import { dirname, splitExtension } from '../files.js';
+import { abortable, headersFor, releaseBody, withTimeout } from '../request.js';
+import { HttpStatusError, withRetry } from '../retry.js';
 import type { DlxContext } from '../types.js';
 import { parsePlaylist } from './parser.js';
-import type { HlsMediaPlaylist, HlsStream } from './types.js';
+import type { HlsByteRange, HlsMediaPlaylist, HlsStream } from './types.js';
 
 /** Resolved media playlist — segments ready to be planned as chunks. */
 export interface HlsMediaResolution {
@@ -17,6 +19,41 @@ export interface HlsMultiStreamResult {
 }
 
 export type HlsResolution = HlsMediaResolution | HlsMultiStreamResult;
+
+export interface HlsRequestOptions {
+  /** Headers of the owning download; defaults to the manager's. */
+  headers?: Record<string, string>;
+  signal?: AbortSignal;
+}
+
+/** One file to download for the final output: a segment or an init section. */
+export interface HlsPart {
+  uri: string;
+  byteRange: HlsByteRange | null;
+  durationSec: number;
+}
+
+/** Lists the parts in output order, inserting each new #EXT-X-MAP section. */
+export function planParts(playlist: HlsMediaPlaylist): HlsPart[] {
+  const parts: HlsPart[] = [];
+  let currentMap: string | null = null;
+  for (const segment of playlist.segments) {
+    const map = segment.map ?? null;
+    const mapKey = map === null ? null : JSON.stringify(map);
+    if (map !== null && mapKey !== currentMap) {
+      parts.push({ uri: map.uri, byteRange: map.byteRange, durationSec: 0 });
+    }
+    currentMap = mapKey;
+    parts.push({
+      uri: segment.uri,
+      byteRange: segment.byteRange,
+      durationSec: segment.durationSec,
+    });
+  }
+  return parts;
+}
+
+const SEGMENT_FILE = /^seg-\d+\.ts$/;
 
 /**
  * HLS playlist resolver + segment concatenator. Downloading is no longer the
@@ -39,16 +76,13 @@ export class HlsSession {
    *  - media playlist → { type: 'media', playlist }
    *  - master with >1 stream → { type: 'multi-stream', streams }
    *  - master with 1 stream → resolves that stream's media playlist
-   *  Throws on live streams (no #EXT-X-ENDLIST). */
-  async resolve(url: string): Promise<HlsResolution> {
-    const text = await this.fetchText(url);
-    const result = parsePlaylist(text, url);
+   *  Throws on live (no #EXT-X-ENDLIST) and on encrypted streams. */
+  async resolve(url: string, options: HlsRequestOptions = {}): Promise<HlsResolution> {
+    const master = await this.fetchPlaylist(url, url, options);
+    const result = parsePlaylist(master.text, master.url);
 
     if (result.type === 'media') {
-      if (result.playlist.isLive) {
-        throw new Error('Live HLS streams are not supported');
-      }
-      return { type: 'media', playlist: result.playlist };
+      return { type: 'media', playlist: assertSupported(result.playlist) };
     }
 
     const streams = result.playlist.streams;
@@ -59,15 +93,12 @@ export class HlsSession {
     }
 
     // Single stream — resolve directly.
-    const mediaText = await this.fetchText(streams[0]!.uri);
-    const mediaResult = parsePlaylist(mediaText, streams[0]!.uri);
+    const media = await this.fetchPlaylist(streams[0]!.uri, url, options);
+    const mediaResult = parsePlaylist(media.text, media.url);
     if (mediaResult.type !== 'media') {
       throw new Error('Expected media playlist, got another master playlist');
     }
-    if (mediaResult.playlist.isLive) {
-      throw new Error('Live HLS streams are not supported');
-    }
-    return { type: 'media', playlist: mediaResult.playlist };
+    return { type: 'media', playlist: assertSupported(mediaResult.playlist) };
   }
 
   /** Register each stream of a multi-stream master as a separate idle download. */
@@ -75,22 +106,26 @@ export class HlsSession {
     streams: HlsStream[],
     baseFilename: string,
     outputPath: string,
+    source?: { url: string; headers: Record<string, string> },
   ): Promise<void> {
-    const ext = path.extname(baseFilename) || '.ts';
-    const stem = path.basename(baseFilename, ext);
-    const dir = path.dirname(outputPath);
+    const { stem, ext } = splitExtension(baseFilename);
+    const dir = dirname(outputPath);
 
     for (let i = 0; i < streams.length; i++) {
       const stream = streams[i]!;
       const qualifier =
-        stream.resolution ??
+        // Comes from the server and ends up in a filename, so check its shape.
+        (/^\d+x\d+$/.test(stream.resolution ?? '') ? stream.resolution : null) ??
         (stream.bandwidth ? `${Math.round(stream.bandwidth / 1000)}kbps` : null) ??
         `stream-${i + 1}`;
-      const filename = `${stem} ${qualifier}${ext}`;
+      const filename = `${stem} ${qualifier}${ext === '' ? '.ts' : ext}`;
       await this.context.addUrl(stream.uri, {
         filename,
         targetPath: dir,
         autoStart: false,
+        ...(source === undefined
+          ? {}
+          : { headers: headersFor(stream.uri, source.url, source.headers) }),
       });
     }
   }
@@ -115,43 +150,69 @@ export class HlsSession {
       await io.concatSegments(segments, output);
       return;
     }
-    // Binary concat fallback: read each segment and append to output.
-    const parts: Uint8Array[] = [];
-    for (const seg of segments) {
-      parts.push(await io.readFile(seg));
-    }
-    const total = parts.reduce((acc, p) => acc + p.byteLength, 0);
-    const merged = new Uint8Array(total);
+    // Binary concat fallback: one segment in memory at a time.
+    await io.writeFile(output, new Uint8Array(0));
     let offset = 0;
-    for (const part of parts) {
-      merged.set(part, offset);
-      offset += part.byteLength;
+    for (const segment of segments) {
+      const bytes = await io.readFile(segment);
+      if (bytes.byteLength > 0) await io.writeChunk(output, offset, bytes);
+      offset += bytes.byteLength;
     }
-    await io.writeFile(output, merged);
   }
 
   // ---- helpers -------------------------------------------------------------
 
-  private async fetchText(url: string): Promise<string> {
-    const res = await this.context.io.fetch(url, {
-      headers: { Accept: 'application/vnd.apple.mpegurl, application/x-mpegurl, */*' },
+  /** Returns the playlist with its post-redirect URL, the base for its URIs. */
+  private fetchPlaylist(
+    url: string,
+    origin: string,
+    options: HlsRequestOptions,
+  ): Promise<{ text: string; url: string }> {
+    const { io, requestTimeout, maxRetries, retryDelay, retryBackoff } = this.context;
+    const headers = {
+      Accept: 'application/vnd.apple.mpegurl, application/x-mpegurl, */*',
+      ...headersFor(url, origin, options.headers ?? this.context.headers),
+    };
+    const attempt = (): Promise<{ text: string; url: string }> =>
+      withTimeout(
+        async (signal, touch) => {
+          const res = await abortable(io.fetch(url, { headers, signal }), signal, releaseBody);
+          if (!res.ok) {
+            releaseBody(res);
+            throw HttpStatusError.from(res, `Failed to fetch playlist: HTTP ${res.status} ${url}`);
+          }
+          touch();
+          const finalUrl = res.url !== undefined && res.url.length > 0 ? res.url : url;
+          return { text: await res.text(), url: finalUrl };
+        },
+        { signal: options.signal, timeoutMs: requestTimeout },
+      );
+    return withRetry(attempt, {
+      maxRetries,
+      retryDelay,
+      retryBackoff,
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
     });
-    if (!res.ok) throw new Error(`Failed to fetch playlist: HTTP ${res.status} ${url}`);
-    return res.text();
   }
 
-  /** Delete all segment files on cancel/error cleanup. */
+  /** Best-effort removal of all segment files; gaps in the numbering are fine. */
   async cleanup(segDir: string): Promise<void> {
-    try {
-      const io = this.context.io;
-      // Best-effort: unlink known paths, ignore errors.
-      for (let i = 0; ; i++) {
-        const p = io.joinPath(segDir, `seg-${String(i).padStart(6, '0')}.ts`);
-        if (!(await io.exists(p))) break;
-        await io.unlink(p).catch(() => undefined);
+    const io = this.context.io;
+    const names = await io.listDir(segDir).catch((): string[] => []);
+    for (const name of names) {
+      if (SEGMENT_FILE.test(name)) {
+        await io.unlink(io.joinPath(segDir, name)).catch(() => undefined);
       }
-    } catch {
-      // ignore
     }
   }
+}
+
+function assertSupported(playlist: HlsMediaPlaylist): HlsMediaPlaylist {
+  if (playlist.isLive) throw new Error('Live HLS streams are not supported');
+  // Saving ciphertext as a finished video would be worse than failing.
+  const encryption = playlist.encryption ?? null;
+  if (encryption !== null) {
+    throw new Error(`Encrypted HLS streams are not supported (${encryption})`);
+  }
+  return playlist;
 }

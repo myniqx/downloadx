@@ -67,6 +67,11 @@ export interface InjectedFunctions {
   appendFile?: (path: string, buffer: Uint8Array) => Promise<void>;
   /** Optional: enables final size verification before rename. */
   fileSize?: (path: string) => Promise<number>;
+  /**
+   * Optional: copies a file. Used when `rename` fails across devices; without
+   * it the whole file goes through memory.
+   */
+  copyFile?: (from: string, to: string) => Promise<void>;
   /** Optional: concatenates HLS segment files into a single output file. Falls back to binary concat if absent. */
   concatSegments?: (segments: string[], output: string) => Promise<void>;
 }
@@ -100,6 +105,7 @@ export interface GlobalConfig extends DownloadConfig {
   readonly speedLimit: number;
   readonly targetChunkCount: number;
   readonly minChunkSize: number;
+  readonly chunkMode: ChunkMode;
   readonly journal: boolean;
   readonly sharedThrottle: { consume: (bytes: number, signal?: AbortSignal) => Promise<void> };
 }
@@ -164,7 +170,7 @@ export interface DownloadXConfig {
   requestTimeout?: number;
 
   /**
-   * Write an NDJSON journal sidecar (`{filename}.downloadx.log`) recording
+   * Write an NDJSON journal sidecar (`{id}.downloadx.log`) recording
    * retries, splits, timeouts, and state changes. Requires `io.appendFile`.
    */
   journal?: boolean;
@@ -207,7 +213,7 @@ export interface DownloadOptions {
   /** Extra HTTP headers merged with manager headers. */
   headers?: Record<string, string>;
 
-  /** Override the download id. Defaults to sha256(url).slice(0, 16). */
+  /** Override the download id. Defaults to a 16-character hash of the URL. */
   id?: string;
 
   /** Start the download immediately after addUrl. */
@@ -266,6 +272,8 @@ export interface ChunkSnapshot {
   uri?: string;
   /** HLS segment: segment duration in seconds (from #EXTINF), for ETA. */
   durationSec?: number;
+  /** HLS segment: start of its byte range inside `uri` (#EXT-X-BYTERANGE). */
+  remoteOffset?: number;
 }
 
 /** Result of the initial HTTP probe. */
@@ -305,6 +313,10 @@ export interface MetaFile {
   targetPath: string | null;
   minChunkSize: number | null;
   journal: boolean | null;
+  chunkMode: ChunkMode | null;
+  maxRetries: number | null;
+  retryDelay: number | null;
+  retryBackoff: number | null;
   /** Whether the resolved resource is an HLS playlist. Persisted so resume can
    *  reconstruct segment chunks without re-probing. */
   isHls: boolean;
