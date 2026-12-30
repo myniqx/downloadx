@@ -389,6 +389,8 @@ class DownloadService extends ChangeNotifier implements DownloadsApi {
       item.tick();
       frame[item.id] = item.info.speed.toDouble();
     }
+    // Redrawing an unchanged chart would keep an idle app busy.
+    if (frame.isEmpty && totalHistory.isFlat) return;
     totalHistory.push(frame);
     ticker.value++;
   }

@@ -9,6 +9,8 @@ class SpeedHistory {
   /// Changes with every frame, so painters know when to repaint.
   int revision = 0;
 
+  bool get isFlat => frames.every((frame) => frame.isEmpty);
+
   void push(Map<String, double> frame) {
     frames.add(frame);
     if (frames.length > capacity) frames.removeAt(0);

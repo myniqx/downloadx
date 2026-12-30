@@ -17,6 +17,8 @@ const mcpPort = 46583;
 /// interface). Off by default; every request needs the token from Settings.
 class McpService extends ChangeNotifier {
   McpService(this._service, {this.port = mcpPort}) {
+    // Would print every request.
+    silenceMcpLogs();
     _service.addListener(_sync);
     _sync();
   }

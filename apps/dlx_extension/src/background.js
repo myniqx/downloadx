@@ -1,158 +1,172 @@
-"use strict";
+import { capturedIn, clearCaptured, watchRequests } from './captured.js';
+import { addDownload, isConnected, send, startConnection } from './connection.js';
+import {
+  chooseFilename, cleanTitle, fileExtensions, hasDownloadExtension, isWebUrl, setFileExtensions,
+} from './media.js';
 
-import { registerRequestWatcher, getCapturedForTab, clearCapturedForTab, updateFileExtensions } from './request-watcher.js';
-import { startWsClient, isConnected, sendWs, addWsListener } from './ws-client.js';
+// ---- Settings from the app --------------------------------------------------
 
-startWsClient();
+let monitor = true;
+let downloads = [];
 
-addWsListener(({ type, msg }) => {
-  if (type === 'connect' || type === 'disconnect') {
-    updateAllBadges();
-    chrome.runtime.sendMessage({ action: 'ws-status', connected: type === 'connect' }).catch(() => {});
-  }
+function applyOptions({ fileExtensions: types, browseMonitor }) {
+  if (Array.isArray(types)) setFileExtensions(types);
+  if (typeof browseMonitor === 'boolean') monitor = browseMonitor;
+}
 
-  if (type === 'message') {
-    switch (msg.type) {
-      case 'handshake':
-      case 'options':
-        applyOptions(msg.options ?? msg);
-        break;
-      case 'progress':
-        chrome.runtime.sendMessage({ action: 'progress', downloads: msg.downloads }).catch(() => {});
-        break;
-    }
+const ready = chrome.storage.session.get('options').then(({ options }) => {
+  if (options) applyOptions(options);
+});
+
+startConnection((message) => {
+  switch (message.type) {
+    case 'handshake':
+    case 'options':
+      applyOptions(message.options);
+      void chrome.storage.session.set({ options: message.options });
+      break;
+    case 'progress':
+      downloads = message.downloads;
+      tellPopup({ event: 'progress', downloads });
+      break;
+    case 'connected':
+    case 'disconnected':
+      downloads = [];
+      tellPopup({ event: 'connection', connected: isConnected() });
+      break;
   }
 });
 
-function applyOptions(options) {
-  if (Array.isArray(options.fileExtensions)) {
-    updateFileExtensions(options.fileExtensions);
-    chrome.storage.session.set({ fileExtensions: options.fileExtensions });
-  }
-  if (typeof options.browseMonitor === 'boolean') {
-    chrome.storage.session.set({ browseMonitor: options.browseMonitor });
-  }
+function tellPopup(message) {
+  // Fails while the popup is closed.
+  chrome.runtime.sendMessage(message).catch(() => {});
 }
 
 // ---- Badge ------------------------------------------------------------------
 
-function updateBadge(tabId) {
-  const count = getCapturedForTab(tabId).length;
-  chrome.action.setBadgeText({ text: count > 0 ? String(count) : '', tabId });
-  chrome.action.setBadgeBackgroundColor({ color: '#4d8eff', tabId });
+async function updateBadge(tabId) {
+  const count = (await capturedIn(tabId)).length;
+  await Promise.all([
+    chrome.action.setBadgeText({ text: count ? String(count) : '', tabId }),
+    chrome.action.setBadgeBackgroundColor({ color: '#2b62e3', tabId }),
+    chrome.action.setTitle({ title: 'dlx', tabId }),
+  ]).catch(() => {}); // the tab is gone
 }
 
-function updateAllBadges() {
-  chrome.tabs.query({}, (tabs) => tabs.forEach(t => updateBadge(t.id)));
+/** For problems that come up while the popup is closed. */
+async function flagProblem(tabId, text) {
+  await Promise.all([
+    chrome.action.setBadgeText({ text: '!', tabId }),
+    chrome.action.setBadgeBackgroundColor({ color: '#c62f33', tabId }),
+    chrome.action.setTitle({ title: `dlx: ${text}`, tabId }),
+  ]).catch(() => {});
 }
 
-chrome.tabs.onActivated.addListener(({ tabId }) => updateBadge(tabId));
+watchRequests({
+  enabled: () => ready.then(() => monitor),
+  onCaptured: updateBadge,
+});
+chrome.tabs.onActivated.addListener(({ tabId }) => void updateBadge(tabId));
 
-registerRequestWatcher((item) => updateBadge(item.tabId));
+// ---- Adding downloads -------------------------------------------------------
+
+/** What the browser would send, for links it has not requested itself. */
+async function browserHeaders(url, page) {
+  const cookies = await chrome.cookies.getAll({ url }).catch(() => []);
+  return {
+    'User-Agent': navigator.userAgent,
+    ...(isWebUrl(page) ? { Referer: page } : {}),
+    ...(cookies.length
+      ? { Cookie: cookies.map((c) => `${c.name}=${c.value}`).join('; ') }
+      : {}),
+  };
+}
+
+async function add(item, { page, openDialog }) {
+  if (!isWebUrl(item.url)) return 'This can only be played by the page itself';
+  return addDownload({
+    url: item.url,
+    openDialog,
+    options: {
+      filename: chooseFilename(item),
+      description: cleanTitle(item.pageTitle) ?? undefined,
+      headers: item.headers ?? (await browserHeaders(item.url, page)),
+      metadata: { source: 'browser', ...(isWebUrl(page) ? { page } : {}) },
+    },
+  });
+}
 
 // ---- Context menu -----------------------------------------------------------
 
 chrome.runtime.onInstalled.addListener(() => {
   chrome.contextMenus.create({
-    id: 'dlx-download-with',
+    id: 'download',
     title: 'Download with dlx',
     contexts: ['link', 'video', 'audio', 'image'],
   });
 });
 
-chrome.contextMenus.onClicked.addListener((info, tab) => {
-  if (info.menuItemId !== 'dlx-download-with') return;
-  if (!isConnected()) return;
-
-  const url = info.srcUrl || info.linkUrl;
-  if (!url) return;
-
-  const filename = url.split('?')[0].split('/').pop() || undefined;
-  const metadata = {
-    fromExtension: 'true',
-    sourcePageUrl: tab?.url ?? '',
-    sourcePageTitle: tab?.title ?? '',
-  };
-
-  sendWs({
-    action: 'add-url',
-    url,
+chrome.contextMenus.onClicked.addListener(async ({ linkUrl, srcUrl }, tab) => {
+  // A picture that links to a file: the file is what people are after.
+  const url = linkUrl && hasDownloadExtension(linkUrl) ? linkUrl : (srcUrl ?? linkUrl);
+  const seen = (await capturedIn(tab.id)).find((item) => item.url === url);
+  const error = await add(seen ?? { url, pageTitle: tab.title }, {
+    page: tab.url,
     openDialog: true,
-    options: { filename, description: tab?.title ?? undefined, metadata },
   });
+  await (error ? flagProblem(tab.id, error) : updateBadge(tab.id));
 });
 
-// ---- Messages from popup ----------------------------------------------------
+// ---- Requests from the popup ------------------------------------------------
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  if (msg.action === 'get-status') {
-    sendResponse({ connected: isConnected() });
-    return;
+const activeTab = async () =>
+  (await chrome.tabs.query({ active: true, currentWindow: true }))[0];
+
+/** Runs in the page. */
+function findLinks(types) {
+  const links = new Map();
+  for (const a of document.querySelectorAll('a[href]')) {
+    if (!/^https?:$/.test(a.protocol) || links.has(a.href)) continue;
+    const type = /\.(\w+)$/.exec(a.pathname)?.[1].toLowerCase();
+    if (!types.includes(type)) continue;
+    links.set(a.href, { url: a.href, label: a.textContent.trim().replace(/\s+/g, ' ') });
   }
-
-  if (msg.action === 'get-captured') {
-    chrome.tabs.query({ active: true, currentWindow: true }, ([tab]) => {
-      sendResponse({ items: tab ? getCapturedForTab(tab.id) : [] });
-    });
-    return true;
-  }
-
-  if (msg.action === 'scan-tab') {
-    chrome.storage.session.get(['fileExtensions', 'browseMonitor'], (stored) => {
-      const browseMonitor = stored.browseMonitor !== false;
-      if (!browseMonitor) { sendResponse({ links: [] }); return; }
-
-      const exts = stored.fileExtensions ?? null;
-      chrome.tabs.query({ active: true, currentWindow: true }, ([tab]) => {
-        if (!tab?.id) { sendResponse({ links: [] }); return; }
-        chrome.scripting.executeScript(
-          { target: { tabId: tab.id }, func: scanPageLinks, args: [exts] },
-          (results) => sendResponse({ links: results?.[0]?.result ?? [] }),
-        );
-      });
-    });
-    return true;
-  }
-
-  if (msg.action === 'add-url') {
-    if (!isConnected()) { sendResponse({ ok: false, error: 'dlx is not running' }); return; }
-    sendWs({
-      action: 'add-url',
-      url: msg.url,
-      openDialog: msg.openDialog ?? false,
-      options: msg.options ?? {},
-    });
-    sendResponse({ ok: true });
-    return;
-  }
-
-  if (msg.action === 'clear-captured') {
-    chrome.tabs.query({ active: true, currentWindow: true }, ([tab]) => {
-      if (tab) { clearCapturedForTab(tab.id); updateBadge(tab.id); }
-      sendResponse({ ok: true });
-    });
-    return true;
-  }
-});
-
-// Injected into page context — no extension APIs.
-function scanPageLinks(fileExtensions) {
-  const extSet = fileExtensions
-    ? new Set(fileExtensions.map(e => e.toLowerCase()))
-    : new Set(['zip','gz','tar','rar','7z','iso','dmg','pkg','exe','msi','deb','rpm','apk','mp4','mkv','avi','mov','webm','mp3','flac','aac','wav','pdf','epub','torrent']);
-
-  const extRe = new RegExp('\\.(' + [...extSet].join('|') + ')(\\?.*)?$', 'i');
-  const seen = new Set();
-  const links = [];
-  document.querySelectorAll('a[href]').forEach(a => {
-    const href = a.href;
-    if (!href || seen.has(href) || !extRe.test(href)) return;
-    seen.add(href);
-    links.push({
-      url: href,
-      filename: a.textContent.trim() || href.split('/').pop().split('?')[0] || href,
-      size: null,
-    });
-  });
-  return links;
+  return [...links.values()];
 }
+
+async function itemsIn(tab) {
+  await ready;
+  if (!tab) return [];
+  const items = await capturedIn(tab.id);
+  if (!monitor) return items;
+  const seen = new Set(items.map((i) => i.url));
+  const [scan] = await chrome.scripting
+    .executeScript({ target: { tabId: tab.id }, func: findLinks, args: [fileExtensions()] })
+    .catch(() => []); // browser pages can't be scanned
+  return [...items, ...(scan?.result ?? []).filter((link) => !seen.has(link.url))];
+}
+
+const requests = {
+  state: async () => ({
+    connected: isConnected(),
+    downloads,
+    items: await itemsIn(await activeTab()),
+  }),
+  add: async ({ item, openDialog }) => ({
+    error: await add(item, { page: (await activeTab())?.url, openDialog }),
+  }),
+  clear: async () => {
+    const tab = await activeTab();
+    await clearCaptured(tab.id);
+    await updateBadge(tab.id);
+    return {};
+  },
+  show: async () => ({ sent: await send({ action: 'show' }) }),
+};
+
+chrome.runtime.onMessage.addListener((message, _sender, reply) => {
+  const run = requests[message.request];
+  if (!run) return false;
+  run(message).then(reply, (error) => reply({ error: String(error) }));
+  return true;
+});

@@ -37,7 +37,8 @@ class WindowRequest {
 /// Local connections to the running app, on the loopback interface only:
 ///
 ///  * the browser extension (`/`), recognised by its origin, which browsers
-///    don't let web pages fake. It can add downloads and see their progress.
+///    don't let web pages fake. It can add downloads, see their progress
+///    and bring the app's window up.
 ///  * download windows (`/window`) and a second start of the app (`/show`),
 ///    which are our own processes and present [token].
 class BridgeServer {
@@ -190,6 +191,8 @@ class BridgeServer {
             await _service.add(request);
           }
           _send(socket, {'type': 'added', 'url': url});
+        case 'show':
+          onShowApp();
         case 'list':
           _send(socket, _progress());
       }
