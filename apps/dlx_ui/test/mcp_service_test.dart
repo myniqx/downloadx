@@ -23,9 +23,7 @@ void main() {
   });
 
   Future<McpClient> connect([String? token]) async {
-    final client = McpClient(
-      const Implementation(name: 'test', version: '1'),
-    );
+    final client = McpClient(const Implementation(name: 'test', version: '1'));
     await client.connect(
       StreamableHttpClientTransport(
         Uri.parse(mcp.url),

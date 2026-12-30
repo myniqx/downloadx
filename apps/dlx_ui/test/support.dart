@@ -50,9 +50,8 @@ class FileServer {
       }
       var from = 0;
       var to = size - 1;
-      final range = RegExp(
-        r'bytes=(\d+)-(\d*)',
-      ).firstMatch(request.headers.value('range') ?? '');
+      final range = RegExp(r'bytes=(\d+)-(\d*)')
+          .firstMatch(request.headers.value('range') ?? '');
       if (range != null) {
         from = int.parse(range[1]!);
         if (range[2]!.isNotEmpty) to = min(to, int.parse(range[2]!));
@@ -121,3 +120,32 @@ Matcher requestError(String text) => throwsA(
 
 Map<String, dynamic> jsonRoundTrip(Object? value) =>
     jsonDecode(jsonEncode(value)) as Map<String, dynamic>;
+
+/// An HLS master playlist with two qualities of two segments each.
+Future<String> servePlaylist() async {
+  final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+  addTearDown(() => server.close(force: true));
+  server.listen((request) async {
+    final path = request.uri.path;
+    if (path.endsWith('.m3u8')) {
+      request.response.headers.set(
+        'content-type',
+        'application/vnd.apple.mpegurl',
+      );
+    }
+    if (request.method != 'HEAD') {
+      request.response.write(switch (path) {
+        '/master.m3u8' =>
+          '#EXTM3U\n'
+              '#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\nlow.m3u8\n'
+              '#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\nhigh.m3u8\n',
+        '/low.m3u8' || '/high.m3u8' =>
+          '#EXTM3U\n#EXT-X-TARGETDURATION:4\n'
+              '#EXTINF:4,\na.ts\n#EXTINF:4,\nb.ts\n#EXT-X-ENDLIST\n',
+        _ => 'segment',
+      });
+    }
+    await request.response.close();
+  });
+  return 'http://127.0.0.1:${server.port}/master.m3u8';
+}

@@ -143,6 +143,7 @@ class _DownloadWindowAppState extends State<DownloadWindowApp> {
               item: item,
               api: _client,
               onRemoved: widget.onClose,
+              onOpenStream: _client.follow,
             ),
           ),
         ),

@@ -20,6 +20,7 @@ class DownloadView extends StatelessWidget {
     required this.api,
     this.header,
     this.onRemoved,
+    this.onOpenStream,
   });
 
   final DownloadItem item;
@@ -28,6 +29,9 @@ class DownloadView extends StatelessWidget {
   /// Extra controls next to the name, for example to close the panel.
   final Widget? header;
   final VoidCallback? onRemoved;
+
+  /// Shows a stream of a playlist instead, after it was started.
+  final ValueChanged<String>? onOpenStream;
 
   @override
   Widget build(BuildContext context) => DefaultTabController(
@@ -92,7 +96,13 @@ class DownloadView extends StatelessWidget {
             Expanded(
               child: TabBarView(
                 children: [
-                  _ProgressTab(item: item),
+                  info.streams.isEmpty
+                      ? _ProgressTab(item: item)
+                      : _StreamsTab(
+                          info: info,
+                          api: api,
+                          onOpenStream: onOpenStream,
+                        ),
                   _OptionsTab(info: info, api: api),
                   _LogTab(item: item, api: api),
                 ],
@@ -153,6 +163,7 @@ class FileIcon extends StatelessWidget {
 
 /// "12.4 MB of 60.0 MB", or segments for a stream.
 String amountText(DownloadInfo info) {
+  if (info.streams.isNotEmpty) return '${info.streams.length} qualities';
   final done = formatBytes(info.downloadedBytes);
   if (info.isHls) {
     return '${info.segmentsDone ?? 0} of ${info.segmentsTotal ?? '?'} segments · $done';
@@ -162,6 +173,59 @@ String amountText(DownloadInfo info) {
   return info.phase == Phase.completed
       ? formatBytes(total)
       : '$done of ${formatBytes(total)}';
+}
+
+/// The qualities a master playlist offers.
+class _StreamsTab extends StatelessWidget {
+  const _StreamsTab({
+    required this.info,
+    required this.api,
+    required this.onOpenStream,
+  });
+  final DownloadInfo info;
+  final DownloadsApi api;
+  final ValueChanged<String>? onOpenStream;
+
+  @override
+  Widget build(BuildContext context) => ListView(
+    padding: const EdgeInsets.all(Gap.l),
+    children: [
+      Text('Choose a quality', style: TextSizes.heading),
+      const SizedBox(height: Gap.xs),
+      Text(
+        'This address offers the same video in several versions. '
+        'Each one is a download of its own.',
+        style: TextSizes.small.copyWith(color: context.colors.muted),
+      ),
+      const SizedBox(height: Gap.m),
+      for (final MapEntry(key: id, value: name) in info.streams.entries)
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: Gap.xs),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  name,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextSizes.body,
+                ),
+              ),
+              const SizedBox(width: Gap.m),
+              OutlinedButton(
+                onPressed: () => guard(context, () async {
+                  await api.start(id);
+                  onOpenStream?.call(id);
+                }),
+                child: const Text('Download'),
+              ),
+            ],
+          ),
+        ),
+      const SizedBox(height: Gap.l),
+      _Fact('Address', info.url, copy: true),
+    ],
+  );
 }
 
 class _ProgressTab extends StatelessWidget {
@@ -560,11 +624,12 @@ class DownloadActions extends StatelessWidget {
   Widget build(BuildContext context) {
     final phase = info.phase;
     final id = info.id;
+    final playlist = info.streams.isNotEmpty;
     return Row(
       children: [
         Expanded(
           child: phase == Phase.completed
-              ? (canOpenFiles
+              ? (canOpenFiles && !playlist
                     ? FilledButton.icon(
                         onPressed: () => guard(context, () => api.openFile(id)),
                         icon: const Icon(Icons.open_in_new, size: 17),
@@ -573,7 +638,7 @@ class DownloadActions extends StatelessWidget {
                     : FilledButton.icon(
                         onPressed: () => guard(context, () => api.restart(id)),
                         icon: const Icon(Icons.refresh, size: 17),
-                        label: const Text('Download again'),
+                        label: Text(playlist ? 'Look again' : 'Download again'),
                       ))
               : phase.canPause
               ? FilledButton.icon(
@@ -591,7 +656,7 @@ class DownloadActions extends StatelessWidget {
                   }),
                 ),
         ),
-        if (phase == Phase.completed && canOpenFiles) ...[
+        if (phase == Phase.completed && canOpenFiles && !playlist) ...[
           const SizedBox(width: Gap.s),
           Expanded(
             child: OutlinedButton.icon(
@@ -661,7 +726,7 @@ class DownloadMenu extends StatelessWidget {
           () => _restart(context),
         ),
         entry(Icons.close, 'Remove from list', () => _remove(context)),
-        if (done)
+        if (done && info.streams.isEmpty)
           entry(
             Icons.delete_outline,
             'Delete file',

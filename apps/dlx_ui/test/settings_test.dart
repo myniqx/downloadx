@@ -30,27 +30,30 @@ void main() {
     expect(s.toJson(), fallback.toJson());
   });
 
-  test('settings survive a restart, a broken file does not stop the app',
-      () async {
-    final dir = await Directory.systemTemp.createTemp('dlx_settings');
-    addTearDown(() => dir.delete(recursive: true));
-    final store = SettingsStore('${dir.path}/settings.json', fallback);
-    final changed = fallback.merge({
-      'maxRetries': 7,
-      'headers': {'A': 'b'},
-      'fileTypes': ['ZIP'],
-    });
-    await store.save(changed);
-    expect((await store.load()).toJson(), changed.toJson());
-    expect(changed.fileTypes, ['zip']);
+  test(
+    'settings survive a restart, a broken file does not stop the app',
+    () async {
+      final dir = await Directory.systemTemp.createTemp('dlx_settings');
+      addTearDown(() => dir.delete(recursive: true));
+      final store = SettingsStore('${dir.path}/settings.json', fallback);
+      final changed = fallback.merge({
+        'maxRetries': 7,
+        'headers': {'A': 'b'},
+        'fileTypes': ['ZIP'],
+      });
+      await store.save(changed);
+      expect((await store.load()).toJson(), changed.toJson());
+      expect(changed.fileTypes, ['zip']);
 
-    await File('${dir.path}/settings.json').writeAsString('{');
-    expect((await store.load()).toJson(), fallback.toJson());
-  });
+      await File('${dir.path}/settings.json').writeAsString('{');
+      expect((await store.load()).toJson(), fallback.toJson());
+    },
+  );
 
   group('checkSettings', () {
-    Matcher fails(String text) => throwsA(isA<RequestError>()
-        .having((e) => e.message, 'message', contains(text)));
+    Matcher fails(String text) => throwsA(
+      isA<RequestError>().having((e) => e.message, 'message', contains(text)),
+    );
     check(Map<String, Object?> s) => checkSettings(s, downloadSettingKeys);
 
     test('names what is wrong', () {

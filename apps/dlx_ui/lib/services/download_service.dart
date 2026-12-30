@@ -60,6 +60,9 @@ class DownloadService extends ChangeNotifier implements DownloadsApi {
     return service;
   }
 
+  /// Metadata key that links a stream to its playlist, as in the CLI.
+  static const _streamOf = 'streamOf';
+
   static const tickInterval = Duration(milliseconds: 500);
 
   final DownloadX _manager;
@@ -240,16 +243,19 @@ class DownloadService extends ChangeNotifier implements DownloadsApi {
   Future<String> report(String id) async => _require(id).describeText();
 
   @override
-  Future<void> openFile(String id) => openPath(_finishedPath(id));
+  Future<void> openFile(String id) async => openPath(_finishedPath(id));
 
   @override
-  Future<void> showInFolder(String id) => revealPath(_finishedPath(id));
+  Future<void> showInFolder(String id) async => revealPath(_finishedPath(id));
 
   /// Path of a finished file.
   String _finishedPath(String id) {
     final d = _require(id);
     if (d.state != DownloadState.completed) {
       throw const RequestError('The download is not finished yet');
+    }
+    if (item(id)?.info.streams.isNotEmpty ?? false) {
+      throw const RequestError('A playlist has no file, choose a quality');
     }
     return d.targetFilePath;
   }
@@ -348,8 +354,35 @@ class DownloadService extends ChangeNotifier implements DownloadsApi {
   void _track(Download d) =>
       _items.putIfAbsent(d.id, () => DownloadItem(_describe(d)));
 
-  DownloadInfo _describe(Download d) =>
-      DownloadInfo.of(d, queued: _queued.contains(d.id), speeds: _meters[d.id]);
+  DownloadInfo _describe(Download d) => DownloadInfo.of(
+    d,
+    queued: _queued.contains(d.id),
+    speeds: _meters[d.id],
+    streams: d.state == DownloadState.completed ? _streamsOf(d.id) : const {},
+  );
+
+  /// The best quality first.
+  Map<String, String> _streamsOf(String playlist) {
+    // The engine names them "Video 1280x720.ts" or "Video 800kbps.ts".
+    int quality(Download d) => int.parse(
+      RegExp(r'(\d+)(x\d+|kbps)\.\w+$').firstMatch(d.filename)?[1] ?? '0',
+    );
+    final streams = [
+      for (final d in _manager.list())
+        if (d.meta.metadata?[_streamOf] == playlist) d,
+    ]..sort((a, b) => quality(b).compareTo(quality(a)));
+    return {for (final d in streams) d.id: d.filename};
+  }
+
+  /// An HLS master playlist "completes" by adding one download per quality,
+  /// which the engine doesn't announce.
+  void _adoptStreams(String playlist) {
+    for (final d in _manager.list()) {
+      if (_items.containsKey(d.id)) continue;
+      d.setMetadata({_streamOf: playlist});
+      _track(d);
+    }
+  }
 
   void _refresh(String id) {
     final d = _manager.getDownload(id);
@@ -358,18 +391,15 @@ class DownloadService extends ChangeNotifier implements DownloadsApi {
 
   void _onEvent(DownloadEvent e) {
     final id = e.downloadId;
-    if (!_items.containsKey(id)) {
-      // The engine adds the streams of an HLS master playlist by itself.
-      final d = _manager.getDownload(id);
-      if (d == null) return;
-      _track(d);
-      notifyListeners();
-    }
+    if (!_items.containsKey(id)) return;
     switch (e) {
       case StateChangeEvent() || CompletedEvent() || ErrorEvent():
         final state = _manager.getDownload(id)?.state;
         if (state == DownloadState.probing) _queued.remove(id);
-        if (state == DownloadState.completed) _pinFolder(id);
+        if (state == DownloadState.completed) {
+          _pinFolder(id);
+          _adoptStreams(id);
+        }
         if (state != DownloadState.downloading) _meters.remove(id);
         _refresh(id);
         notifyListeners();

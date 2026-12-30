@@ -21,6 +21,10 @@ class DownloadItem extends ChangeNotifier {
 
   /// Adds one frame to the speed chart; called at a steady rate.
   void tick() {
-    if (_info.phase == Phase.downloading) speedHistory.push(_info.chunkSpeeds);
+    if (_info.phase != Phase.downloading) return;
+    // Segments of a stream come and go too fast to show one by one.
+    speedHistory.push(
+      _info.isHls ? {'all': _info.speed.toDouble()} : _info.chunkSpeeds,
+    );
   }
 }

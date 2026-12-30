@@ -217,6 +217,17 @@ void main() {
       expect(second.connected, isTrue);
     });
 
+    test('moves on to the chosen quality of a playlist', () async {
+      final window = await openWindow(const WindowRequest.add());
+      await window.add(AddRequest(url: await servePlaylist()));
+      await until(() => window.item?.info.streams.length == 2);
+      final id = window.item!.info.streams.keys.first;
+      await window.start(id);
+      await window.follow(id);
+      await until(() => window.item!.id == id);
+      await until(() => window.item!.info.phase == Phase.completed);
+    });
+
     test('errors arrive as readable messages', () async {
       final window = await openWindow(const WindowRequest.add());
       await expectLater(

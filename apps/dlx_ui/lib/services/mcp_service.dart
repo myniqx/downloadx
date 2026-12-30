@@ -92,7 +92,9 @@ class McpService extends ChangeNotifier {
         instructions:
             'Manages downloads in the dlx app on this computer. '
             'Typical use: add_download, then wait_for_download with the '
-            'returned id. Sizes are bytes, durations are milliseconds, '
+            'returned id. A video link may be a playlist: it completes at once and '
+            'lists its qualities as streams (id: file name), start one with '
+            'resume_downloads. Sizes are bytes, durations are milliseconds, '
             'speeds are bytes per second.',
       ),
     );
@@ -347,7 +349,10 @@ class McpService extends ChangeNotifier {
     'totalBytes': info.totalBytes,
     if (info.phase.isRunning) 'speed': info.speed,
     if (info.phase.isRunning) 'etaMs': info.etaMs,
-    if (info.phase == Phase.completed) 'path': _path(info),
+    if (info.streams.isNotEmpty)
+      'streams': info.streams
+    else if (info.phase == Phase.completed)
+      'path': _path(info),
     'error': ?info.error,
     'url': info.url,
   };

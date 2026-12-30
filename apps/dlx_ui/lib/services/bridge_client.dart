@@ -167,5 +167,8 @@ class BridgeClient extends ChangeNotifier implements DownloadsApi {
   @override
   Future<void> showInFolder(String id) => _call('showInFolder', {'id': id});
 
+  /// Shows another download in this window.
+  Future<void> follow(String id) => _call('follow', {'id': id});
+
   Future<void> close() => _socket.close();
 }

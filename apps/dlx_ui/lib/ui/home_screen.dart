@@ -118,6 +118,10 @@ class _HomeScreenState extends State<HomeScreen> {
                 onPressed: () => Navigator.pop(page),
               ),
               onRemoved: () => Navigator.pop(page),
+              onOpenStream: (id) {
+                Navigator.pop(page);
+                _open(id);
+              },
             ),
           ),
         ),
@@ -175,6 +179,7 @@ class _HomeScreenState extends State<HomeScreen> {
                         child: DownloadView(
                           item: selected,
                           api: _service,
+                          onOpenStream: _open,
                           header: Row(
                             children: [
                               if (widget.onOpenWindow != null)
@@ -552,6 +557,9 @@ class DownloadRow extends StatelessWidget {
       clipBehavior: Clip.antiAlias,
       child: InkWell(
         onTap: onTap,
+        // Lighter than the track of the progress bar.
+        hoverColor: colors.raised.withValues(alpha: 0.4),
+        focusColor: colors.raised.withValues(alpha: 0.4),
         child: Padding(
           padding: const EdgeInsets.fromLTRB(Gap.m, Gap.m, Gap.xs, Gap.m),
           child: ListenableBuilder(
@@ -567,7 +575,9 @@ class DownloadRow extends StatelessWidget {
     final colors = context.colors;
     final phase = info.phase;
     final done = phase == Phase.completed;
+    final playlist = info.streams.isNotEmpty;
     final status = switch (phase) {
+      _ when playlist => 'Choose a quality',
       Phase.downloading => [
         formatSpeed(info.speed),
         if (info.etaMs != null) '${formatDuration(info.etaMs!)} left',
@@ -652,7 +662,7 @@ class DownloadRow extends StatelessWidget {
             icon: const Icon(Icons.play_arrow),
             onPressed: () => guard(context, () => api.start(info.id)),
           )
-        else
+        else if (!playlist)
           IconButton(
             tooltip: 'Show in folder',
             icon: const Icon(Icons.folder_open),

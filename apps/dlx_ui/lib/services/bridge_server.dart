@@ -341,6 +341,8 @@ class _WindowSession {
       case 'probe':
         final headers = (args['headers'] as Map).cast<String, String>();
         return (await _service.probe(args['url'] as String, headers)).toJson();
+      case 'follow':
+        _follow(id);
       case 'start':
         await _service.start(id);
       case 'pause':

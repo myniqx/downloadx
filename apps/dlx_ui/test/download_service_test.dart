@@ -217,6 +217,31 @@ void main() {
     expect(service.phase(id).canStart, isTrue);
   });
 
+  test('the qualities of a video playlist can be chosen', () async {
+    final root = await tempDir();
+    final (:service, :files, support: _) = await openService(root: root);
+    final (:id, existed: _) = await service.add(
+      AddRequest(
+        url: await servePlaylist(),
+        settings: const {'filename': 'Holiday.ts'},
+      ),
+    );
+    await service.reaches(id, Phase.completed);
+    final streams = service.item(id)!.info.streams;
+    expect(streams.values, ['Holiday 1280x720.ts', 'Holiday 640x360.ts']);
+    expect(service.items, hasLength(3));
+    await expectLater(service.openFile(id), requestError('choose a quality'));
+
+    final high = streams.keys.first;
+    await service.start(high);
+    await service.reaches(high, Phase.completed);
+    expect(File('${files.path}/Holiday 1280x720.ts').existsSync(), isTrue);
+
+    await service.shutdown();
+    final (service: next, files: _, support: _) = await openService(root: root);
+    expect(next.item(id)!.info.streams, streams);
+  });
+
   test('download windows get the same picture as the main window', () async {
     final (:service, files: _, support: _) = await openService();
     server.hold();

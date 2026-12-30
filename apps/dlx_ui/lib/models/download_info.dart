@@ -54,6 +54,10 @@ class DownloadInfo {
   final bool isHls;
   final int? segmentsDone;
   final int? segmentsTotal;
+
+  /// The qualities of an HLS master playlist, as id and file name. Each one is
+  /// a download of its own; the playlist itself has no file.
+  final Map<String, String> streams;
   final bool? acceptsRanges;
   final String? contentType;
   final List<ChunkSnapshot> chunks;
@@ -85,6 +89,7 @@ class DownloadInfo {
     required this.isHls,
     required this.segmentsDone,
     required this.segmentsTotal,
+    this.streams = const {},
     required this.acceptsRanges,
     required this.contentType,
     required this.chunks,
@@ -97,6 +102,7 @@ class DownloadInfo {
     Download d, {
     required bool queued,
     SpeedMeter? speeds,
+    Map<String, String> streams = const {},
   }) {
     final desc = d.describe();
     final meta = d.meta;
@@ -126,6 +132,7 @@ class DownloadInfo {
       isHls: meta.isHls || desc.hlsTotalSegments != null,
       segmentsDone: desc.hlsSegmentsDone,
       segmentsTotal: desc.hlsTotalSegments,
+      streams: streams,
       acceptsRanges: d.probe == null && meta.finalUrl == null
           ? null
           : meta.acceptsRanges,
@@ -201,6 +208,7 @@ class DownloadInfo {
     'isHls': isHls,
     'segmentsDone': segmentsDone,
     'segmentsTotal': segmentsTotal,
+    'streams': streams,
     'acceptsRanges': acceptsRanges,
     'contentType': contentType,
     'chunks': [for (final c in chunks) c.toJson()],
@@ -227,6 +235,7 @@ class DownloadInfo {
     isHls: j['isHls'] as bool,
     segmentsDone: j['segmentsDone'] as int?,
     segmentsTotal: j['segmentsTotal'] as int?,
+    streams: (j['streams'] as Map).cast(),
     acceptsRanges: j['acceptsRanges'] as bool?,
     contentType: j['contentType'] as String?,
     chunks: [
