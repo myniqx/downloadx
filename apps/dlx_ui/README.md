@@ -26,8 +26,20 @@ A Flutter app for Linux and Windows, also buildable for Android, on top of the
 
 Files are never overwritten: a taken name becomes `name (1).ext`.
 
-On Android there is only the main window: no separate windows, tray, extension or
-MCP server.
+## Android
+
+There is only the main window: no separate windows, tray, extension or MCP server.
+Instead:
+
+- **Share → dlx** in a browser or any other app opens the form with the link. Only
+  the link arrives, no cookies, so a file behind a login may fail.
+- Files go to `Download/dlx`. Other folders have to be inside Download or Documents,
+  Android doesn't let apps write elsewhere.
+- Downloads go on in the background, with a notification that shows the progress and
+  can pause them. Android 15 and newer allow about six hours a day of this; then dlx
+  pauses and can be resumed by opening it.
+- "Open" uses the app for that kind of file. For an `.apk`, and for "Show in folder",
+  it opens the Downloads app.
 
 ## Agents (MCP)
 
@@ -77,6 +89,24 @@ flutter pub get
 flutter run -d linux                           # or: -d windows, an Android device
 flutter run -d linux --dart-define=DLX_DEMO=true   # made-up downloads, no network
 flutter build linux --release
+flutter build apk --release
+```
+
+A release for Android needs a key of your own; without one it is signed with the
+debug key. Create it once and keep it safe, updates must be signed with the same key:
+
+```bash
+keytool -genkey -v -keystore android/release.jks -keyalg RSA -keysize 2048 \
+  -validity 10000 -alias dlx
+```
+
+Then write `android/key.properties`. Git ignores both files.
+
+```properties
+storeFile=release.jks
+storePassword=...
+keyAlias=dlx
+keyPassword=...
 ```
 
 ## Develop
@@ -98,6 +128,7 @@ flutter test
 | `lib/services/bridge_server.dart`, `bridge_client.dart` | Connection to download windows and the extension |
 | `lib/services/window_launcher.dart`, `single_instance.dart` | Start a window process; bring up the app that already runs |
 | `lib/services/mcp_service.dart` | MCP server and tools |
+| `lib/services/android.dart` | Notifications, shared links and opening files; the other end is `AppHost.kt` and `TransferService.kt` |
 | `lib/ui/` | Screens and widgets, colors in `theme.dart`; see [design.md](./design.md) |
 
 A download window is a separate process of the same program. It only displays and

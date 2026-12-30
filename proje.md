@@ -293,6 +293,9 @@ The [README](./apps/dlx_ui/README.md) has the file map and the look is described
 6. **Never log header values or show them to agents.** They hold the user's logins.
 7. **Agents can't do what can't be undone** outside the download list: no deleting
    finished files, no app settings.
+8. **On Android the Flutter engine belongs to `AppHost`, not to the activity**, so
+   downloads outlive it. `TransferService` only keeps the process alive and shows
+   progress. Phases reach it from `services/android.dart`; it decides nothing itself.
 
 Run `dart format lib test && flutter analyze && flutter test` before pushing.
 

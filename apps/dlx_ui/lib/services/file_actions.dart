@@ -1,15 +1,20 @@
 import 'dart:io';
 
+import 'android.dart';
 import 'downloads_api.dart';
 
 /// Whether the system can open files and folders for us.
-final bool canOpenFiles =
+final bool canOpenFiles = canPickFolders || Platform.isAndroid;
+
+/// Android's picker returns folders that we then may not write to.
+final bool canPickFolders =
     Platform.isLinux || Platform.isWindows || Platform.isMacOS;
 
 Future<void> openPath(String path) async {
   if (!await File(path).exists()) {
     throw const RequestError('The file is no longer there');
   }
+  if (Platform.isAndroid) return androidOpenFile(path);
   await _run(switch (Platform.operatingSystem) {
     // Not `start`: cmd would interpret special characters in the name.
     'windows' => ('explorer.exe', [path]),
@@ -24,6 +29,7 @@ Future<void> revealPath(String path) async {
   if (!await folder.exists()) {
     throw const RequestError('The folder is no longer there');
   }
+  if (Platform.isAndroid) return androidOpenDownloads();
   await _run(switch (Platform.operatingSystem) {
     'windows' => ('explorer.exe', ['/select,', path]),
     'macos' => ('open', ['-R', path]),

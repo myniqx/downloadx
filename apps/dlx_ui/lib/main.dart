@@ -7,6 +7,7 @@ import 'package:path_provider/path_provider.dart';
 import 'desktop.dart';
 import 'dev/demo_io.dart';
 import 'download_window.dart';
+import 'services/android.dart';
 import 'services/bridge_server.dart';
 import 'services/download_service.dart';
 import 'services/downloads_api.dart';
@@ -33,7 +34,7 @@ Future<void> main() async {
     downloadsDir: await _downloadsDir(),
     io: _demo ? DemoIo() : null,
   );
-  if (!isDesktop) return runApp(DlxApp(service: service));
+  if (!isDesktop) return _runMobile(service);
 
   final window = DesktopWindow(
     title: 'dlx',
@@ -93,6 +94,16 @@ Future<void> main() async {
   );
 }
 
+void _runMobile(DownloadService service) {
+  // Keeps a link that arrives before the first frame.
+  final dialogs = StreamController<AddRequest>();
+  final host = Platform.isAndroid
+      ? AndroidHost(service, onShared: dialogs.add)
+      : null;
+  runApp(DlxApp(service: service, dialogRequests: dialogs.stream));
+  host?.start();
+}
+
 class DlxApp extends StatelessWidget {
   const DlxApp({
     super.key,
@@ -144,6 +155,7 @@ Future<String> _supportDir() async {
 }
 
 Future<String> _downloadsDir() async {
+  if (Platform.isAndroid) return '${await androidDownloadsFolder()}/dlx';
   final sep = Platform.pathSeparator;
   for (final find in [
     getDownloadsDirectory,

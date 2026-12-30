@@ -248,6 +248,8 @@ class DownloadService extends ChangeNotifier implements DownloadsApi {
   @override
   Future<void> showInFolder(String id) async => revealPath(_finishedPath(id));
 
+  String? pathOf(String id) => _manager.getDownload(id)?.targetFilePath;
+
   /// Path of a finished file.
   String _finishedPath(String id) {
     final d = _require(id);

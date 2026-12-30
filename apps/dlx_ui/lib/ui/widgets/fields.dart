@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:downloadx/downloadx.dart' show ChunkMode;
 import 'package:file_selector/file_selector.dart';
 import 'package:material_ui/material_ui.dart';
@@ -30,8 +32,16 @@ class FieldSpec {
   final bool perDownload;
 }
 
-const saveFields = [
-  FieldSpec('targetPath', 'Folder', FieldKind.path, 'Where finished files go'),
+final saveFields = [
+  FieldSpec(
+    'targetPath',
+    'Folder',
+    FieldKind.path,
+    Platform.isAndroid
+        ? 'Where finished files go. Android allows folders inside Download '
+              'and Documents'
+        : 'Where finished files go',
+  ),
 ];
 
 const speedFields = [
@@ -417,7 +427,7 @@ class FolderField extends StatelessWidget {
           onCommit: onChanged,
         ),
       ),
-      if (canOpenFiles) ...[
+      if (canPickFolders) ...[
         const SizedBox(width: Gap.s),
         OutlinedButton(
           onPressed: enabled ? _browse : null,
