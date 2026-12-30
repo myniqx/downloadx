@@ -248,6 +248,54 @@ class DownloadX implements DlxContext {
   /// Clear all global headers.
   void clearHeaders() => _baseConfig.headers = null;
 
+  /// Chunking strategy; `single` stops further splits. null
+  /// restores the default. Downloads with their own value keep it unless
+  /// `override` is set.
+  void setChunkMode(ChunkMode? value, {bool override = false}) {
+    _baseConfig.chunkMode = value ?? DefaultConfig.chunkMode;
+    if (!override) return;
+    for (final dl in _downloads.values) {
+      dl.setChunkMode(null);
+    }
+  }
+
+  /// Retries per request before it fails; takes effect on the next failure. null
+  /// restores the default. Downloads with their own value keep it unless
+  /// `override` is set.
+  void setMaxRetries(int? value, {bool override = false}) {
+    _baseConfig.maxRetries = value ?? DefaultConfig.maxRetries;
+    if (!override) return;
+    for (final dl in _downloads.values) {
+      dl.setMaxRetries(null);
+    }
+  }
+
+  /// Base delay (ms) between retries; takes effect on the next request. null
+  /// restores the default. Downloads with their own value keep it unless
+  /// `override` is set.
+  void setRetryDelay(int? value, {bool override = false}) {
+    _baseConfig.retryDelay = value ?? DefaultConfig.retryDelay;
+    if (!override) return;
+    for (final dl in _downloads.values) {
+      dl.setRetryDelay(null);
+    }
+  }
+
+  /// Multiplier applied to the delay after every retry. null
+  /// restores the default. Downloads with their own value keep it unless
+  /// `override` is set.
+  void setRetryBackoff(num? value, {bool override = false}) {
+    _baseConfig.retryBackoff = value ?? DefaultConfig.retryBackoff;
+    if (!override) return;
+    for (final dl in _downloads.values) {
+      dl.setRetryBackoff(null);
+    }
+  }
+
+  /// Network idle timeout (ms) for all downloads. null restores the default.
+  void setRequestTimeout(int? ms) =>
+      _baseConfig.requestTimeout = ms ?? DefaultConfig.requestTimeout;
+
   @override
   int get maxRetries => _baseConfig.maxRetries ?? DefaultConfig.maxRetries;
 

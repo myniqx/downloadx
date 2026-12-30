@@ -383,6 +383,38 @@ export class Download implements GlobalConfig {
     this.save();
   }
 
+  /** Chunking strategy; `single` stops further splits. `null` follows the manager again. */
+  setChunkMode(value: ChunkMode | null): void {
+    const old = this._meta.chunkMode;
+    this._meta.chunkMode = value;
+    this.addLog({ code: 'config.chunkMode', params: { old: old ?? 'global', new: value ?? 'global' } });
+    this.save();
+  }
+
+  /** Retries per request before it fails; takes effect on the next failure. `null` follows the manager again. */
+  setMaxRetries(value: number | null): void {
+    const old = this._meta.maxRetries;
+    this._meta.maxRetries = value;
+    this.addLog({ code: 'config.maxRetries', params: { old: old ?? 'global', new: value ?? 'global' } });
+    this.save();
+  }
+
+  /** Base delay (ms) between retries; takes effect on the next request. `null` follows the manager again. */
+  setRetryDelay(value: number | null): void {
+    const old = this._meta.retryDelay;
+    this._meta.retryDelay = value;
+    this.addLog({ code: 'config.retryDelay', params: { old: old ?? 'global', new: value ?? 'global' } });
+    this.save();
+  }
+
+  /** Multiplier applied to the delay after every retry. `null` follows the manager again. */
+  setRetryBackoff(value: number | null): void {
+    const old = this._meta.retryBackoff;
+    this._meta.retryBackoff = value;
+    this.addLog({ code: 'config.retryBackoff', params: { old: old ?? 'global', new: value ?? 'global' } });
+    this.save();
+  }
+
   /** Override the filename. null clears the override (falls back to probe then URL). */
   setFilename(name: string | null): void {
     const old = this._meta.filename;

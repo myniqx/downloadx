@@ -273,6 +273,39 @@ export class DownloadX implements DlxContext {
     return this.baseConfig.chunkMode ?? DEFAULT_CONFIG.chunkMode;
   }
 
+  /** Chunking strategy; `single` stops further splits. `null` restores the default.
+   *  Downloads with their own value keep it unless `override` is set. */
+  setChunkMode(value: ChunkMode | null, override = false): void {
+    this.baseConfig.chunkMode = value ?? DEFAULT_CONFIG.chunkMode;
+    if (override) for (const dl of this.downloads.values()) dl.setChunkMode(null);
+  }
+
+  /** Retries per request before it fails; takes effect on the next failure. `null` restores the default.
+   *  Downloads with their own value keep it unless `override` is set. */
+  setMaxRetries(value: number | null, override = false): void {
+    this.baseConfig.maxRetries = value ?? DEFAULT_CONFIG.maxRetries;
+    if (override) for (const dl of this.downloads.values()) dl.setMaxRetries(null);
+  }
+
+  /** Base delay (ms) between retries; takes effect on the next request. `null` restores the default.
+   *  Downloads with their own value keep it unless `override` is set. */
+  setRetryDelay(value: number | null, override = false): void {
+    this.baseConfig.retryDelay = value ?? DEFAULT_CONFIG.retryDelay;
+    if (override) for (const dl of this.downloads.values()) dl.setRetryDelay(null);
+  }
+
+  /** Multiplier applied to the delay after every retry. `null` restores the default.
+   *  Downloads with their own value keep it unless `override` is set. */
+  setRetryBackoff(value: number | null, override = false): void {
+    this.baseConfig.retryBackoff = value ?? DEFAULT_CONFIG.retryBackoff;
+    if (override) for (const dl of this.downloads.values()) dl.setRetryBackoff(null);
+  }
+
+  /** Network idle timeout (ms) for all downloads. `null` restores the default. */
+  setRequestTimeout(ms: number | null): void {
+    this.baseConfig.requestTimeout = ms ?? DEFAULT_CONFIG.requestTimeout;
+  }
+
   get maxRetries(): number {
     return this.baseConfig.maxRetries ?? DEFAULT_CONFIG.maxRetries;
   }

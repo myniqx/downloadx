@@ -136,6 +136,10 @@ autostart).
   `setJournal(bool?, {override})` — `null` resets to the built-in default;
   `override: true` forces the value onto every download regardless of their
   current per-download setting
+- `setChunkMode(ChunkMode?, {override})` / `setMaxRetries(int?, {override})` /
+  `setRetryDelay(int?, {override})` / `setRetryBackoff(num?, {override})` —
+  `null` restores the default; `override: true` drops the per-download values
+- `setRequestTimeout(int?)` — network idle timeout for all downloads
 - `setHeaders(Map<String, String?>)` — merge HTTP headers into the global
   config; `null` values in the map remove that key. Use `clearHeaders()` to
   remove all of them.
@@ -148,6 +152,8 @@ autostart).
 - `setSpeedLimit(int?)` / `setTargetPath(String?)` /
   `setTargetChunkCount(int?)` / `setMinChunkSize(int?)` / `setJournal(bool?)` —
   `null` clears the per-download override and reverts to the global value
+- `setChunkMode(ChunkMode?)` / `setMaxRetries(int?)` / `setRetryDelay(int?)` /
+  `setRetryBackoff(num?)` — same rule
 - `setFilename(String?)` — override the final filename; `null` reverts to the
   probe/URL-derived name
 - `setDescription(String?)` — attach a free-form note; `null` clears it

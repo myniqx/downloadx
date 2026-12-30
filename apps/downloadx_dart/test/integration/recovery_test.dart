@@ -154,6 +154,45 @@ void main() {
       expect(h.manager.list(), [fresh]);
     });
 
+    test('retry and chunking setters are live, and override drops own values',
+        () async {
+      final m = DownloadX(DownloadXConfig(io: MockIo(), targetPath: '/d'));
+      final own = await m.addUrl(urlA,
+          DownloadOptions(maxRetries: 9, chunkMode: ChunkMode.single));
+      final follower = await m.addUrl('https://example.com/other.bin');
+      m
+        ..setChunkMode(ChunkMode.single)
+        ..setMaxRetries(2)
+        ..setRetryDelay(5)
+        ..setRetryBackoff(3)
+        ..setRequestTimeout(1234);
+      expect(
+          m.getConfig(),
+          allOf([
+            containsPair('chunkMode', 'single'),
+            containsPair('maxRetries', 2),
+            containsPair('retryDelay', 5),
+            containsPair('retryBackoff', 3),
+            containsPair('requestTimeout', 1234),
+          ]));
+      expect([
+        follower.maxRetries,
+        follower.retryDelay,
+        follower.requestTimeout
+      ], [2, 5, 1234]);
+      expect(own.maxRetries, 9);
+
+      m.setMaxRetries(4, override: true);
+      expect(own.maxRetries, 4);
+      own.setRetryDelay(77);
+      expect([own.retryDelay, own.meta.retryDelay], [77, 77]);
+      own.setRetryDelay(null);
+      expect(own.retryDelay, 5);
+      own.setChunkMode(null);
+      m.setChunkMode(null);
+      expect(own.chunkMode, ChunkMode.auto);
+    });
+
     test('setters write into a config copy and show up in getConfig()', () {
       final config = DownloadXConfig(
           io: MockIo(), targetPath: '/downloads', headers: {'A': '1'});

@@ -353,6 +353,42 @@ class Download implements GlobalConfig {
     _save();
   }
 
+  /// Chunking strategy; `single` stops further splits. null
+  /// follows the manager again.
+  void setChunkMode(ChunkMode? value) {
+    final old = _meta.chunkMode;
+    _meta.chunkMode = value;
+    addLog(code: 'config.chunkMode', params: {'old': old?.name ?? 'global', 'new': value?.name ?? 'global'});
+    _save();
+  }
+
+  /// Retries per request before it fails; takes effect on the next failure. null
+  /// follows the manager again.
+  void setMaxRetries(int? value) {
+    final old = _meta.maxRetries;
+    _meta.maxRetries = value;
+    addLog(code: 'config.maxRetries', params: {'old': old ?? 'global', 'new': value ?? 'global'});
+    _save();
+  }
+
+  /// Base delay (ms) between retries; takes effect on the next request. null
+  /// follows the manager again.
+  void setRetryDelay(int? value) {
+    final old = _meta.retryDelay;
+    _meta.retryDelay = value;
+    addLog(code: 'config.retryDelay', params: {'old': old ?? 'global', 'new': value ?? 'global'});
+    _save();
+  }
+
+  /// Multiplier applied to the delay after every retry. null
+  /// follows the manager again.
+  void setRetryBackoff(num? value) {
+    final old = _meta.retryBackoff;
+    _meta.retryBackoff = value;
+    addLog(code: 'config.retryBackoff', params: {'old': old ?? 'global', 'new': value ?? 'global'});
+    _save();
+  }
+
   /// Override the filename. null clears the override (falls back to probe then URL).
   void setFilename(String? name) {
     final old = _meta.filename;

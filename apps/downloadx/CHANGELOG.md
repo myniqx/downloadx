@@ -24,6 +24,8 @@
   save immediately and never modify the caller's objects.
 - Finished files can be moved across devices; provide `copyFile` to do so
   without loading them into memory.
+- New live setters on `DownloadX` and `Download`: `setChunkMode`, `setMaxRetries`,
+  `setRetryDelay`, `setRetryBackoff`; and `DownloadX.setRequestTimeout`.
 - New: `isRunning`, `isStopping`, `whenIdle()`, `persist()` on `Download`, and the
   errors `ContentEncodedError` and `IncompleteBodyError`.
 - Tooling: TypeScript 7, Vitest 5, tsdown, and oxlint instead of ESLint.

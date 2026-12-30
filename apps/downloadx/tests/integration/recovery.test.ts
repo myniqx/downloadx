@@ -132,6 +132,33 @@ describe('manager lifecycle', () => {
     expect(h.manager.list()).toEqual([fresh]);
   });
 
+  it('retry and chunking setters are live, and override drops per-download values', async () => {
+    const h = setup();
+    const m = h.manager;
+    const own = await m.addUrl(URL_A, { maxRetries: 9, chunkMode: 'single' });
+    const follower = await m.addUrl('https://example.com/other.bin');
+    m.setChunkMode('single');
+    m.setMaxRetries(2);
+    m.setRetryDelay(5);
+    m.setRetryBackoff(3);
+    m.setRequestTimeout(1234);
+    expect(m.getConfig()).toMatchObject({
+      chunkMode: 'single', maxRetries: 2, retryDelay: 5, retryBackoff: 3, requestTimeout: 1234,
+    });
+    expect([follower.maxRetries, follower.retryDelay, follower.requestTimeout]).toEqual([2, 5, 1234]);
+    expect(own.maxRetries).toBe(9);
+
+    m.setMaxRetries(4, true);
+    expect(own.maxRetries).toBe(4);
+    own.setRetryDelay(77);
+    expect([own.retryDelay, own.meta.retryDelay]).toEqual([77, 77]);
+    own.setRetryDelay(null);
+    expect(own.retryDelay).toBe(5);
+    own.setChunkMode(null);
+    m.setChunkMode(null);
+    expect(own.chunkMode).toBe('auto');
+  });
+
   it('setters write into the config copy and are visible in getConfig()', () => {
     const h = setup({ headers: { A: '1' } });
     const m = h.manager;

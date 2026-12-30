@@ -210,6 +210,10 @@ they were first written.
   `setJournal(enabled | null, override?)` — pass `override: true` to force the
   new value onto every download; `null` resets to the built-in default. Without
   `override`, only downloads still carrying the old global value are updated.
+- `setChunkMode(mode | null, override?)` / `setMaxRetries(n | null, override?)` /
+  `setRetryDelay(ms | null, override?)` / `setRetryBackoff(n | null, override?)` —
+  `null` restores the default; `override: true` drops the per-download values
+- `setRequestTimeout(ms | null)` — network idle timeout for all downloads
 - `setHeaders(patch | null)` — merge HTTP headers into the global config;
   `null` values in the patch remove that key; pass `null` to clear all global headers
 
@@ -225,6 +229,8 @@ they were first written.
 - `setTargetChunkCount(n | null)` / `setMinChunkSize(bytes | null)` /
   `setJournal(enabled | null)` — per-download overrides; `null` clears and
   reverts to the global value
+- `setChunkMode(mode | null)` / `setMaxRetries(n | null)` /
+  `setRetryDelay(ms | null)` / `setRetryBackoff(n | null)` — same rule
 - `setFilename(name | null)` — override the final filename; `null` reverts to
   the probe/URL-derived name
 - `setDescription(text | null)` — attach a free-form note to this download
