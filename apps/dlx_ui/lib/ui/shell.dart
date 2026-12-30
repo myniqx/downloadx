@@ -2,8 +2,8 @@ import 'dart:async';
 
 import 'package:downloadx/downloadx.dart';
 import 'package:flutter/foundation.dart' show kDebugMode;
-import 'package:flutter/material.dart';
-import 'package:window_manager/window_manager.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:window_manager/legacy.dart';
 
 import '../models/download_vm.dart';
 import '../services/download_service.dart';

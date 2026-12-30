@@ -1,5 +1,5 @@
 import 'package:downloadx/downloadx.dart';
-import 'package:flutter/material.dart' hide DiagnosticLevel;
+import 'package:material_ui/material_ui.dart' hide DiagnosticLevel;
 
 import '../../../util/palette.dart';
 import '../ui/dlx_card.dart';
