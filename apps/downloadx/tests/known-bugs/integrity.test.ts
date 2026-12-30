@@ -16,7 +16,9 @@ describe('known bugs — file integrity', () => {
     interceptFetch(h, async (_url, init, proceed) => {
       const res = await proceed();
       if (init?.method === 'HEAD') return res;
-      return { ...res, body: new Response(body.slice(0, 120)).body };
+      // The server never gets past byte 120, no matter where a request starts.
+      const start = Number(/bytes=(\d+)/.exec(init?.headers?.['Range'] ?? '')?.[1] ?? 0);
+      return { ...res, body: new Response(body.slice(start, Math.max(start, 120))).body };
     });
     const d = await h.manager.addUrl(URL_A);
     await d.start();

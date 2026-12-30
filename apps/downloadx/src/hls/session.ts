@@ -1,7 +1,7 @@
 import { dirname, splitExtension } from '../files.js';
 import { abortable, headersFor, releaseBody, withTimeout } from '../request.js';
 import { HttpStatusError, withRetry } from '../retry.js';
-import type { DlxContext } from '../types.js';
+import type { DlxContext, DownloadConfig } from '../types.js';
 import { parsePlaylist } from './parser.js';
 import type { HlsByteRange, HlsMediaPlaylist, HlsStream } from './types.js';
 
@@ -21,8 +21,6 @@ export interface HlsMultiStreamResult {
 export type HlsResolution = HlsMediaResolution | HlsMultiStreamResult;
 
 export interface HlsRequestOptions {
-  /** Headers of the owning download; defaults to the manager's. */
-  headers?: Record<string, string>;
   signal?: AbortSignal;
 }
 
@@ -68,6 +66,8 @@ export class HlsSession {
   constructor(
     private readonly id: string,
     private readonly context: DlxContext,
+    /** Request settings; a Download passes its own overrides. */
+    private readonly config: DownloadConfig = context,
   ) {}
 
   // ---- playlist resolution -------------------------------------------------
@@ -168,10 +168,10 @@ export class HlsSession {
     origin: string,
     options: HlsRequestOptions,
   ): Promise<{ text: string; url: string }> {
-    const { io, requestTimeout, maxRetries, retryDelay, retryBackoff } = this.context;
+    const { io, requestTimeout, maxRetries, retryDelay, retryBackoff } = this.config;
     const headers = {
       Accept: 'application/vnd.apple.mpegurl, application/x-mpegurl, */*',
-      ...headersFor(url, origin, options.headers ?? this.context.headers),
+      ...headersFor(url, origin, this.config.headers),
     };
     const attempt = (): Promise<{ text: string; url: string }> =>
       withTimeout(

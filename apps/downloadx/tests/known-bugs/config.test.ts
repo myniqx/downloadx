@@ -125,4 +125,13 @@ describe('known bugs — configuration and reporting', () => {
     await d.start();
     expect(d.getChunkSnapshots().length).toBeGreaterThan(1);
   });
+
+  it('CFG-14 the error log entry names the real cause', async () => {
+    const h = setup({ maxRetries: 0 });
+    h.fetch.route(URL_A, { body: makeBytes(100), failTimes: 99 });
+    const d = await h.manager.addUrl(URL_A);
+    await d.start();
+    const entry = d.logs.find((e) => e.code === 'download.error');
+    expect(entry?.params?.['message']).toContain('503');
+  });
 });

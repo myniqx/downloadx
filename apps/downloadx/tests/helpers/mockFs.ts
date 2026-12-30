@@ -14,7 +14,7 @@ export class MockFs implements Required<Omit<InjectedFunctions, 'fetch' | 'conca
   private readonly files = new Map<string, Uint8Array>();
   private readonly dirs = new Set<string>();
 
-  concatSegments: InjectedFunctions['concatSegments'] = undefined;
+  concatSegments: InjectedFunctions['concatSegments'] | undefined = undefined;
 
   readonly joinPath = (...segments: string[]): string => {
     if (segments.length === 0) return '';
@@ -61,6 +61,10 @@ export class MockFs implements Required<Omit<InjectedFunctions, 'fetch' | 'conca
     if (buf === undefined) throw new Error(`MockFs: rename source missing: ${from}`);
     this.files.set(to, buf);
     this.files.delete(from);
+  };
+
+  readonly copyFile: NonNullable<InjectedFunctions['copyFile']> = async (from, to) => {
+    this.files.set(to, await this.readFile(from));
   };
 
   readonly unlink: InjectedFunctions['unlink'] = async (path) => {

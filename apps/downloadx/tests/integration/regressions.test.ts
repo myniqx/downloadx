@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
 import { Chunk } from '../../src/chunk.js';
-import { UNKNOWN_SIZE_LENGTH } from '../../src/constants.js';
 import { Download } from '../../src/download.js';
 import { TypedEventEmitter } from '../../src/events.js';
 import type { DownloadEventMap, FetchResponse, InjectedFunctions } from '../../src/types.js';
@@ -220,7 +219,8 @@ describe('regression — unknown total size streams to EOF', () => {
     expect(equalBytes(harness.fs.peek('/dl/nosize.bin')!, body)).toBe(true);
     const snaps = d.getChunkSnapshots();
     expect(snaps).toHaveLength(1);
-    expect(snaps[0]?.length).toBe(UNKNOWN_SIZE_LENGTH);
+    // The real size is recorded once the stream has ended.
+    expect(snaps[0]?.length).toBe(body.length);
   });
 });
 

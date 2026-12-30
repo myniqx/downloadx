@@ -18,5 +18,24 @@
     "node_modules",
     "dist",
     "coverage"
+  ],
+  "rules": {
+    "no-underscore-dangle": "off",
+    "typescript/no-unsafe-type-assertion": "off",
+    "promise/always-return": "off",
+    "promise/no-promise-in-callback": "off",
+    "unicorn/no-array-sort": "off",
+    "typescript/no-unnecessary-type-parameters": "off"
+  },
+  "overrides": [
+    {
+      "files": [
+        "tests/**"
+      ],
+      "rules": {
+        "typescript/no-unnecessary-type-assertion": "off",
+        "unicorn/consistent-function-scoping": "off"
+      }
+    }
   ]
 }

@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 
 import { HlsSession } from '../../src/hls/session.js';
+import type { Download } from '../../src/index.js';
 import { makeBytes } from '../helpers/fixtures.js';
 import {
-  PLAYLIST, interceptFetch, pauseAfter, routePlaylist, setup, sleep, slowWrites,
+  PLAYLIST, interceptFetch, pauseAfter, routePlaylist, settlesWithin, setup, sleep,
+  slowWrites,
 } from './helpers.js';
 
 const hex = (s: string): Uint8Array => new Uint8Array(Buffer.from(s, 'hex'));
@@ -144,5 +146,26 @@ describe('known bugs — HLS', () => {
     const d = await h.manager.addUrl(PLAYLIST);
     await d.start();
     expect(d.state).toBe('completed');
+  });
+
+  it('HLS-11 a hanging playlist request honours cancel and requestTimeout', async () => {
+    const hang = async (h: ReturnType<typeof setup>): Promise<Download> => {
+      routePlaylist(h, PLAYLIST, ['#EXTINF:5,', 's0.ts', ENDLIST]);
+      // The probe succeeds; only the playlist body request never answers.
+      interceptFetch(h, (_url, init, proceed) =>
+        init?.method === 'HEAD' ? proceed() : new Promise(() => undefined));
+      return h.manager.addUrl(PLAYLIST);
+    };
+
+    const cancelled = await hang(setup());
+    const run = cancelled.start();
+    await sleep(30);
+    cancelled.cancel();
+    expect(await settlesWithin(run, 500)).toBe('done');
+    expect(cancelled.state).toBe('cancelled');
+
+    const timedOut = await hang(setup({ requestTimeout: 50, maxRetries: 0 }));
+    expect(await settlesWithin(timedOut.start(), 1_000)).toBe('done');
+    expect(timedOut.state).toBe('error');
   });
 });

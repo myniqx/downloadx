@@ -41,7 +41,7 @@ function makeContext(
   return {
     ...harness.global,
     async addUrl(url: string, options?: DownloadOptions) {
-      addedUrls?.push({ url, options });
+      addedUrls?.push({ url, ...(options === undefined ? {} : { options }) });
     },
   };
 }

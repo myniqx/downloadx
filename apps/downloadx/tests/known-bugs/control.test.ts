@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 
-import { Throttle } from '../../src/index.js';
+import { Chunk } from '../../src/chunk.js';
+import { Throttle, TypedEventEmitter } from '../../src/index.js';
+import type { DownloadEventMap } from '../../src/types.js';
 import { makeBytes } from '../helpers/fixtures.js';
 import {
   URL_A, bodyGets, interceptFetch, settlesWithin, setup, sleep, waitFor, withHeaders,
@@ -199,5 +201,65 @@ describe('known bugs — lifecycle and network control', () => {
     // Refreshing automatically or on the next explicit start() are both fine.
     if (d.state !== 'completed') await d.start();
     expect(d.state).toBe('completed');
+  });
+
+  it('CTL-15 stall restarts do not use up the retry budget', async () => {
+    const h = setup();
+    const body = makeBytes(300);
+    // Every response delivers 100 bytes, then goes silent.
+    h.io.fetch = async (_url, init) => {
+      const start = Number(/bytes=(\d+)/.exec(init?.headers?.['Range'] ?? '')?.[1] ?? 0);
+      const stream = new ReadableStream<Uint8Array>({
+        start(c): void {
+          c.enqueue(body.slice(start, start + 100));
+          if (start + 100 >= body.length) c.close();
+        },
+      });
+      const res = new Response(stream, { status: 206 });
+      return res;
+    };
+    const chunk = new Chunk({
+      id: 'c0',
+      downloadId: 'd',
+      url: URL_A,
+      targetFilePath: '/dl/f.part',
+      offset: 0,
+      length: body.length,
+      initialDownloadedBytes: 0,
+      acceptsRanges: true,
+      global: { ...h.global, maxRetries: 0 },
+      emitter: new TypedEventEmitter<DownloadEventMap>(),
+      medianSpeedRef: () => 0,
+    });
+    const run = chunk.run();
+    for (const bytes of [100, 200]) {
+      await waitFor(() => chunk.downloadedBytes === bytes, `${bytes} bytes`);
+      chunk.restart('stalled');
+    }
+    expect(await settlesWithin(run, 1_000)).toBe('done');
+    expect(chunk.status).toBe('completed');
+    expect(h.fs.peek('/dl/f.part')).toEqual(body);
+  });
+
+  it('CTL-16 the full body sent instead of a range is released', async () => {
+    const h = setup();
+    const body = makeBytes(400);
+    h.fetch.route(URL_A, { body });
+    let ignored = 0;
+    let released = 0;
+    interceptFetch(h, async (_url, init, proceed) => {
+      const res = await proceed();
+      const range = init?.headers?.['Range'];
+      if (init?.method !== 'GET' || range === undefined) return res;
+      ignored += 1;
+      const stream = new ReadableStream<Uint8Array>({ cancel(): void { released += 1; } });
+      return { ...res, status: 200, body: stream };
+    });
+    const d = await h.manager.addUrl(URL_A);
+    await d.start();
+    expect(d.state).toBe('completed');
+    expect(h.fs.peek('/dl/f.bin')).toEqual(body);
+    expect(ignored).toBeGreaterThan(0);
+    expect(released).toBe(ignored);
   });
 });

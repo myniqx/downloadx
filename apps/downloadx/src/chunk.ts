@@ -35,6 +35,9 @@ export type ChunkFailureCode = 'range-not-honored' | 'content-encoded' | 'link-r
 
 const LINK_REJECTED_STATUS = new Set([401, 403, 404, 410]);
 
+/** Ends a stalled attempt so the request is issued again. */
+class StallRestart extends Error {}
+
 export interface ChunkParams {
   id: string;
   downloadId: string;
@@ -234,12 +237,12 @@ export class Chunk {
 
   /**
    * Aborts the current attempt so the retry loop reissues the request from
-   * the bytes already written. Used for stall recovery — the abort reason is
-   * a plain Error (not AbortError), which the retry loop treats as transient.
+   * the bytes already written. Used for stall recovery. It only uses up a
+   * retry when the previous restart brought no progress.
    */
   restart(reason: string): void {
     if (this._status !== 'downloading') return;
-    this.attemptAbort?.abort(new Error(`restart: ${reason}`));
+    this.attemptAbort?.abort(new StallRestart(`restart: ${reason}`));
   }
 
   /**
@@ -266,22 +269,33 @@ export class Chunk {
     // High-water mark: a restart from byte 0 only counts as progress once it
     // gets further than any attempt before it.
     let furthest = this._downloadedBytes;
+    const madeProgress = (): boolean => {
+      if (this._downloadedBytes <= furthest) return false;
+      furthest = this._downloadedBytes;
+      return true;
+    };
+    let restarted = false;
 
     try {
       await withRetry(
         async () => {
-          await this.executeOnce();
+          for (;;) {
+            try {
+              return await this.executeOnce();
+            } catch (err) {
+              const free = err instanceof StallRestart && (madeProgress() || !restarted);
+              if (!free || this._status !== 'downloading') throw err;
+              restarted = true;
+              this._retries += 1;
+            }
+          }
         },
         {
           maxRetries: this.params.global.maxRetries,
           retryDelay: this.params.global.retryDelay,
           retryBackoff: this.params.global.retryBackoff,
           signal: run.signal,
-          madeProgress: () => {
-            if (this._downloadedBytes <= furthest) return false;
-            furthest = this._downloadedBytes;
-            return true;
-          },
+          madeProgress,
           onRetry: (info) => {
             this._retries += 1;
             this._lastError = toMessage(info.error);
@@ -410,6 +424,11 @@ export class Chunk {
         releaseBody(res);
         throw new RangeNotHonoredError();
       }
+      const sentFrom = contentRangeStart(res);
+      if (rangeSent && res.status === 206 && sentFrom !== null && sentFrom !== rangeStart) {
+        releaseBody(res);
+        throw new RangeNotHonoredError();
+      }
       const encoding = contentEncoding(res);
       if (encoding !== null && !openEnded) {
         releaseBody(res);
@@ -443,6 +462,10 @@ export class Chunk {
     const declared = Number.parseInt(res.headers.get('content-length') ?? '', 10);
     if (contentEncoding(res) === null && received < declared) {
       throw new IncompleteBodyError(received, declared);
+    }
+    // An empty body writes nothing, but the file must still exist.
+    if (this._downloadedBytes === 0) {
+      await this.params.global.io.writeFile(this.params.targetFilePath, new Uint8Array(0));
     }
     // The size is known now; record it so a resume sees a finished chunk.
     this._length = this._downloadedBytes;
@@ -563,6 +586,12 @@ export function rangeValidator(source: {
   const { etag, lastModified } = source;
   if (typeof etag === 'string' && !etag.startsWith('W/')) return etag;
   return lastModified ?? null;
+}
+
+/** First byte position a 206 claims to contain, when it says so. */
+function contentRangeStart(res: FetchResponse): number | null {
+  const match = /^\s*bytes\s+(\d+)-/i.exec(res.headers.get('content-range') ?? '');
+  return match === null ? null : Number(match[1]);
 }
 
 function contentEncoding(res: FetchResponse): string | null {
