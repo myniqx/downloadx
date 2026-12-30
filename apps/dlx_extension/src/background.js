@@ -1,17 +1,22 @@
 import { capturedIn, clearCaptured, watchRequests } from './captured.js';
-import { addDownload, isConnected, send, startConnection } from './connection.js';
+import {
+  addDownload, isConnected, send, startConnection, takeOverDownload,
+} from './connection.js';
 import {
   chooseFilename, cleanTitle, fileExtensions, hasDownloadExtension, isWebUrl, setFileExtensions,
 } from './media.js';
+import { watchDownloads } from './takeover.js';
 
 // ---- Settings from the app --------------------------------------------------
 
 let monitor = true;
+let takeOver = true;
 let downloads = [];
 
-function applyOptions({ fileExtensions: types, browseMonitor }) {
+function applyOptions({ fileExtensions: types, browseMonitor, takeOver: take }) {
   if (Array.isArray(types)) setFileExtensions(types);
   if (typeof browseMonitor === 'boolean') monitor = browseMonitor;
+  if (typeof take === 'boolean') takeOver = take;
 }
 
 const ready = chrome.storage.session.get('options').then(({ options }) => {
@@ -96,6 +101,25 @@ async function add(item, { page, openDialog }) {
   });
 }
 
+watchDownloads(async (download, urls) => {
+  await ready;
+  if (!takeOver) return false;
+  const page = download.referrer;
+  for (const url of urls()) {
+    const error = await takeOverDownload({
+      url,
+      size: download.totalBytes,
+      options: {
+        filename: download.filename || undefined,
+        headers: await browserHeaders(url, page),
+        metadata: { source: 'browser', ...(isWebUrl(page) ? { page } : {}) },
+      },
+    });
+    if (!error) return true;
+  }
+  return false;
+});
+
 // ---- Context menu -----------------------------------------------------------
 
 chrome.runtime.onInstalled.addListener(() => {
@@ -161,6 +185,8 @@ const requests = {
     await updateBadge(tab.id);
     return {};
   },
+  pause: async ({ id }) => ({ sent: await send({ action: 'pause', id }) }),
+  resume: async ({ id }) => ({ sent: await send({ action: 'resume', id }) }),
   show: async () => ({ sent: await send({ action: 'show' }) }),
 };
 

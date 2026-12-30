@@ -8,6 +8,8 @@ const request = (name, data = {}) =>
 
 /** @type {Map<string, {item: object, row: HTMLElement, error?: string}>} */
 const rows = new Map();
+/** The same for downloads that don't come from this page. */
+const others = new Map();
 let downloads = new Map(); // url → download in the app
 
 const LABELS = {
@@ -20,6 +22,10 @@ const LABELS = {
   failed: 'Failed',
   cancelled: 'Cancelled',
 };
+
+const RUNNING = new Set(['queued', 'connecting', 'downloading']);
+// What the button offers in the other states; there is nothing to do when done.
+const RESUME = { idle: 'Start', paused: 'Resume', failed: 'Try again', cancelled: 'Start again' };
 
 function formatSize(bytes) {
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
@@ -50,7 +56,11 @@ function createRow(item) {
   row.querySelector('.name').textContent =
     (item.isHls ? cleanTitle(item.pageTitle) : null) ?? name ?? item.url;
   row.title = item.url;
-  row.querySelector('.add').onclick = () => add(item.url, false);
+  row.querySelector('.add').onclick = () => {
+    const download = downloads.get(item.url);
+    if (!download) return add(item.url, false);
+    return request(RUNNING.has(download.state) ? 'pause' : 'resume', { id: download.id });
+  };
   row.querySelector('.window').onclick = () => add(item.url, true);
   return row;
 }
@@ -62,8 +72,14 @@ function updateRow({ item, row, error }) {
   const button = row.querySelector('.add');
   row.classList.toggle('failed', !!error || download?.state === 'failed');
   row.classList.toggle('done', download?.state === 'completed');
-  button.disabled = !!download;
-  button.textContent = download ? 'Added' : 'Download';
+  button.hidden = download?.state === 'completed';
+  button.classList.toggle('primary', !download);
+  button.textContent = !download
+    ? 'Download'
+    : RUNNING.has(download.state)
+      ? 'Pause'
+      : RESUME[download.state];
+  row.querySelector('.window').hidden = !!download && download.state !== 'completed';
   bar.hidden = !download || download.state === 'completed';
   if (download?.percent != null) bar.value = download.percent;
   else bar.removeAttribute('value');
@@ -84,7 +100,27 @@ function updateRow({ item, row, error }) {
   }
 }
 
+/** Lists what is under way in the app but wasn't found on this page. */
+function updateOthers() {
+  for (const [url, { row }] of others) {
+    if (downloads.has(url) && !rows.has(url)) continue;
+    row.remove();
+    others.delete(url);
+  }
+  for (const { url, filename, state } of [...downloads.values()].reverse()) {
+    if (rows.has(url) || others.has(url)) continue;
+    if (state !== 'paused' && !RUNNING.has(state)) continue;
+    const item = { url, serverName: filename };
+    const entry = { item, row: createRow(item) };
+    others.set(url, entry);
+    $('others').append(entry.row);
+  }
+  $('others-title').hidden = $('others').hidden = !others.size;
+  others.forEach(updateRow);
+}
+
 function render() {
+  updateOthers();
   rows.forEach(updateRow);
   $('add-all').disabled = [...rows.keys()].every((url) => downloads.has(url));
 }
@@ -98,7 +134,8 @@ async function add(url, openDialog) {
 }
 
 function setDownloads(list) {
-  downloads = new Map(list.map((d) => [d.url, d]));
+  // Newest first; of the same address the newest counts.
+  downloads = new Map(list.toReversed().map((d) => [d.url, d]));
   render();
 }
 
@@ -112,6 +149,7 @@ async function load() {
   const state = await request('state');
   $('show').hidden = !state.connected;
   if (!state.connected) {
+    $('others-title').hidden = $('others').hidden = true;
     return showMessage('dlx is not running. Start it and it will show up here.');
   }
   rows.clear();

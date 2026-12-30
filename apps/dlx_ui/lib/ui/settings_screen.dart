@@ -237,6 +237,16 @@ class _BrowserPanel extends StatelessWidget {
               onChanged: (v) => set('browserMonitor', v),
             ),
           ),
+          _Line(
+            label: 'Take over downloads',
+            help:
+                'Files of these types that you click in the browser open in dlx. '
+                'What dlx can\'t fetch stays in the browser.',
+            control: Switch(
+              value: settings.browserTakeOver,
+              onChanged: (v) => set('browserTakeOver', v),
+            ),
+          ),
           const SizedBox(height: Gap.s),
           const Text('File types', style: TextSizes.body),
           const SizedBox(height: Gap.s),

@@ -41,6 +41,10 @@ class Settings {
   final bool browserMonitor;
   final List<String> fileTypes;
 
+  /// Whether files of [fileTypes] that the browser starts to download open in
+  /// dlx instead.
+  final bool browserTakeOver;
+
   final bool mcpEnabled;
   final String mcpToken;
 
@@ -62,6 +66,7 @@ class Settings {
     this.keepRunning = true,
     this.browserMonitor = true,
     this.fileTypes = defaultFileTypes,
+    this.browserTakeOver = true,
     this.mcpEnabled = false,
   });
 
@@ -98,6 +103,7 @@ class Settings {
     'keepRunning': keepRunning,
     'browserMonitor': browserMonitor,
     'fileTypes': fileTypes,
+    'browserTakeOver': browserTakeOver,
     'mcpEnabled': mcpEnabled,
     'mcpToken': mcpToken,
   };
@@ -153,6 +159,7 @@ class Settings {
       fileTypes: types is List
           ? [for (final t in types) '$t'.toLowerCase()]
           : fallback.fileTypes,
+      browserTakeOver: value('browserTakeOver', fallback.browserTakeOver),
       mcpEnabled: value('mcpEnabled', fallback.mcpEnabled),
       mcpToken: value('mcpToken', '').isEmpty
           ? fallback.mcpToken

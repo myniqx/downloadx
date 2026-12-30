@@ -34,13 +34,14 @@ header { border-bottom: 1px solid var(--line); }
 footer { border-top: 1px solid var(--line); justify-content: space-between; }
 h1 { flex: 1; font-size: 15px; font-weight: 600; }
 
+main { max-height: 460px; overflow-y: auto; }
+h2 { padding: 8px 12px 0; font-size: 12px; font-weight: 600; color: var(--muted); }
+
 #message { padding: 28px 24px; text-align: center; color: var(--muted); }
 
 ul {
   list-style: none;
   padding: 8px;
-  max-height: 420px;
-  overflow-y: auto;
   display: grid;
   gap: 6px;
 }

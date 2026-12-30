@@ -14,7 +14,8 @@ downloadx/
 └── apps/dlx_extension/   # Chrome extension that talks to the app
 ```
 
-Only the two TypeScript packages belong to the Bun workspace.
+The TypeScript packages and the extension belong to the Bun workspace. All parts
+share one version number.
 
 The library is **runtime-agnostic**: it never imports `node:*` modules. All
 I/O (fetch, file system, path joining) arrives through the
@@ -302,3 +303,8 @@ Plain JavaScript modules without a build step, see its
 them with `textContent`, never as HTML. The service worker is stopped by Chrome when
 idle, so anything that must outlive it goes into `chrome.storage.session`. Run
 `npm test` before pushing.
+
+Taking over a download must never lose it: Chrome's own download is cancelled only
+after the app has reached the same file and confirmed. Chrome holds a download for 15
+seconds at most, so keep `TAKE_OVER_REPLY_MS` (twice) below that and the app's
+`takeOverTimeout` below `TAKE_OVER_REPLY_MS`.

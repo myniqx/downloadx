@@ -147,6 +147,47 @@ void main() {
       expect(service.items, isEmpty);
     });
 
+    test('takes over a browser download only if it gets the file', () async {
+      void takeOver(String url, int size) =>
+          send({'action': 'take-over', 'url': url, 'size': size});
+      Future<void> refused(String url, int size) async {
+        messages.clear();
+        takeOver(url, size);
+        await until(() => last('error') != null);
+        expect(last('error'), containsPair('url', url));
+      }
+
+      await refused(files.url(100, 'a.zip'), 99);
+      await refused(files.url(0, 'x').replaceFirst('/0/', '/gone/'), 100);
+      expect(windows, isEmpty);
+
+      takeOver(files.url(100, 'a.zip'), 100);
+      takeOver(files.url(200, 'b.zip'), -1); // size unknown to the browser
+      await until(() => windows.length == 2);
+      expect(
+        {for (final w in windows) w.prefill!.url},
+        {files.url(100, 'a.zip'), files.url(200, 'b.zip')},
+      );
+
+      await service.updateSettings({'browserTakeOver': false});
+      await refused(files.url(100, 'a.zip'), 100);
+      expect(windows, hasLength(2));
+    });
+
+    test('pauses and resumes downloads', () async {
+      files.hold();
+      final id = (await service.add(AddRequest(url: files.url(5000, 'a')))).id;
+      Phase phase() => service.item(id)!.info.phase;
+      await until(() => phase() == Phase.downloading);
+      send({'action': 'pause', 'id': id});
+      await until(() => phase() == Phase.paused);
+      files.release();
+      send({'action': 'resume', 'id': id});
+      await until(() => phase() == Phase.completed);
+      send({'action': 'pause', 'id': 'unknown'});
+      await until(() => last('error') != null);
+    });
+
     test('can bring the app up', () async {
       send({'action': 'show'});
       await until(() => shown == 1);
@@ -172,6 +213,7 @@ void main() {
       expect(last('options')!['options'], {
         'fileExtensions': ['zip'],
         'browseMonitor': false,
+        'takeOver': true,
       });
     });
   });

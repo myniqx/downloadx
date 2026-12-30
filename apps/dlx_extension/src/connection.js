@@ -5,6 +5,8 @@ const RETRY_MS = 3000;
 // Chrome stops a service worker that is quiet for 30 seconds.
 const KEEP_ALIVE_MS = 20000;
 const REPLY_MS = 10000;
+// Two addresses must fit into the time Chrome holds a download.
+const TAKE_OVER_REPLY_MS = 6000;
 
 let socket = null;
 let retry = null;
@@ -67,17 +69,23 @@ export async function send(message) {
 }
 
 /** Hands a download to the app. Resolves to an error text, or null. */
-export async function addDownload(message) {
+export const addDownload = (message) => ask({ ...message, action: 'add-url' }, REPLY_MS);
+
+/** The same for a download Chrome has begun; the app checks that it can get it. */
+export const takeOverDownload = (message) =>
+  ask({ ...message, action: 'take-over' }, TAKE_OVER_REPLY_MS);
+
+async function ask(message, timeout) {
   if (!(await connected())) return 'dlx is not running';
   return new Promise((resolve) => {
     const entry = { url: message.url, done: finish };
-    const timer = setTimeout(() => finish('dlx did not answer'), REPLY_MS);
+    const timer = setTimeout(() => finish('dlx did not answer'), timeout);
     function finish(error) {
       clearTimeout(timer);
       waiting.delete(entry);
       resolve(error);
     }
     waiting.add(entry);
-    socket.send(JSON.stringify({ ...message, action: 'add-url' }));
+    socket.send(JSON.stringify(message));
   });
 }

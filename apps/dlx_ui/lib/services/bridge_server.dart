@@ -10,6 +10,10 @@ import 'downloads_api.dart';
 /// The port the browser extension looks for.
 const extensionPort = 46582;
 
+/// Less than the extension waits, so a window never opens for a download that
+/// the browser has kept.
+const takeOverTimeout = Duration(seconds: 5);
+
 /// What a download window should show when it opens: a form for a new download,
 /// or an existing download.
 class WindowRequest {
@@ -37,8 +41,8 @@ class WindowRequest {
 /// Local connections to the running app, on the loopback interface only:
 ///
 ///  * the browser extension (`/`), recognised by its origin, which browsers
-///    don't let web pages fake. It can add downloads, see their progress
-///    and bring the app's window up.
+///    don't let web pages fake. It can add, pause and resume downloads, see
+///    their progress and bring the app's window up.
 ///  * download windows (`/window`) and a second start of the app (`/show`),
 ///    which are our own processes and present [token].
 class BridgeServer {
@@ -156,6 +160,7 @@ class BridgeServer {
     'options': {
       'fileExtensions': _service.settings.fileTypes,
       'browseMonitor': _service.settings.browserMonitor,
+      'takeOver': _service.settings.browserTakeOver,
     },
   };
 
@@ -191,11 +196,54 @@ class BridgeServer {
             await _service.add(request);
           }
           _send(socket, {'type': 'added', 'url': url});
+        case 'take-over':
+          // Asks the server first, which must not hold up other messages.
+          unawaited(_takeOver(socket, msg));
+        case 'pause':
+          await _service.pause(msg['id'] as String);
+        case 'resume':
+          await _service.start(msg['id'] as String);
         case 'show':
           onShowApp();
         case 'list':
           _send(socket, _progress());
       }
+    } catch (err) {
+      _send(socket, {
+        'type': 'error',
+        'url': url,
+        'message': describeError(err),
+      });
+    }
+  }
+
+  /// Opens a window for a download the browser has already begun, but only if
+  /// dlx gets the same file: some links work once or need the browser itself.
+  /// On an error the browser carries on.
+  Future<void> _takeOver(WebSocket socket, Map<String, dynamic> msg) async {
+    final url = msg['url'];
+    try {
+      if (!_service.settings.browserTakeOver) {
+        throw const RequestError('Taking over downloads is turned off');
+      }
+      final request = extensionRequest(url as String, msg['options']);
+      final headers = request.settings['headers'] as Map<String, String>?;
+      final found = await _service
+          .probe(url, headers ?? const {})
+          .timeout(takeOverTimeout);
+      if (found.contentType?.startsWith('text/html') ?? false) {
+        throw const RequestError('The server sent a page instead of the file');
+      }
+      final size = msg['size'];
+      if (!found.isHls &&
+          size is num &&
+          size > 0 &&
+          found.totalBytes != null &&
+          found.totalBytes != size) {
+        throw const RequestError('The server sent a different file');
+      }
+      onOpenWindow(WindowRequest.add(request));
+      _send(socket, {'type': 'added', 'url': url});
     } catch (err) {
       _send(socket, {
         'type': 'error',

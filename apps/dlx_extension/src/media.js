@@ -88,6 +88,21 @@ export function sizeFromHeaders(responseHeaders) {
   return Number.isNaN(size) ? null : size;
 }
 
+/**
+ * Where dlx could get a download that Chrome has begun, best address first, or
+ * nothing if it should stay in Chrome. [posted] holds the addresses that were
+ * requested with a form, which can't be repeated.
+ */
+export function takeOverUrls(download, posted) {
+  // Private windows leave no traces, a list in another program would be one.
+  if (download.incognito || download.byExtensionId) return [];
+  const { url, finalUrl, filename } = download;
+  const type = /\.(\w+)$/.exec(filename ?? '')?.[1].toLowerCase() ?? extensionOf(finalUrl ?? url);
+  if (!extensions.has(type)) return [];
+  // The first address outlives a redirect to a link that expires.
+  return [...new Set([url, finalUrl])].filter((u) => isWebUrl(u) && !posted.has(u));
+}
+
 const GENERIC_NAME = /^(master|index|playlist|stream|video|audio|media|hls)(\.\w+)?$/i;
 
 /** "Holiday - VideoSite" → "Holiday" */

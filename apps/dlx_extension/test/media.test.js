@@ -27,6 +27,20 @@ test('file types come from the app', () => {
   media.setFileExtensions(before);
 });
 
+test('takes over only downloads that dlx can repeat', () => {
+  const file = { url: 'https://h/get', finalUrl: 'https://cdn/x?sig=1', filename: 'a.ZIP' };
+  const urls = (changes, posted = []) =>
+    media.takeOverUrls({ ...file, ...changes }, new Set(posted));
+  assert.deepEqual(urls({}), ['https://h/get', 'https://cdn/x?sig=1']);
+  assert.deepEqual(urls({ finalUrl: file.url }), ['https://h/get']);
+  assert.deepEqual(urls({}, ['https://h/get']), ['https://cdn/x?sig=1']);
+  assert.deepEqual(urls({ filename: 'a.html' }), []);
+  assert.deepEqual(urls({ filename: '', finalUrl: 'https://h/b.zip' }).length, 2);
+  assert.deepEqual(urls({ url: 'blob:https://h/1', finalUrl: 'blob:https://h/1' }), []);
+  assert.deepEqual(urls({ incognito: true }), []);
+  assert.deepEqual(urls({ byExtensionId: 'other' }), []);
+});
+
 test('reads the name the server gives', () => {
   const name = (v) => media.nameFromHeaders(headers({ 'content-disposition': v }));
   assert.equal(name('attachment; filename="a; b.zip"'), 'a; b.zip');

@@ -4,16 +4,22 @@ Sends downloads from Chrome and other Chromium browsers to the
 [dlx app](../dlx_ui) on the same computer. The app must be running; it may be
 hidden.
 
+- **Normal clicks**: when the browser starts to download a file of a type dlx
+  handles, a dlx window opens instead. dlx first checks that it gets the same
+  file. If it doesn't, or isn't running, the browser simply carries on. This is so
+  for forms, links that work once and pages that need the browser. Private windows
+  are left alone.
 - **Popup**: lists the files and media the current tab has loaded or links to.
   "Download" starts right away, "Options…" opens a dlx window with all options
-  first. The progress is shown in the list.
+  first. The list shows the progress, with buttons to pause, resume and try again.
+  Unfinished downloads from elsewhere are listed below.
 - **Right click** on a link, image, video or audio: "Download with dlx" opens its
   own window. Several can be open at once.
 - **Logins work**: the cookies, login header, referrer and user agent the browser
   would send are passed on to the app for that download.
 
-Which file types are listed, and whether pages are watched at all, is set in the app
-under **Settings → Browser extension**.
+Which file types count, whether pages are watched and whether downloads are taken
+over is set in the app under **Settings → Browser extension**.
 
 ## Install
 
@@ -32,8 +38,9 @@ npm test    # Node 22 or newer, no dependencies
 | --- | --- |
 | `src/background.js` | Service worker: context menu, requests of the popup, badge |
 | `src/connection.js` | WebSocket to the app at `127.0.0.1:46582`, reconnects by itself |
+| `src/takeover.js` | Offers downloads that Chrome begins to the app |
 | `src/captured.js` | Watches requests and remembers downloads per tab for the session |
-| `src/media.js` | File names, types and sizes; no browser API, covered by tests |
+| `src/media.js` | File names, types, sizes and what may be taken over; no browser API, covered by tests |
 | `src/popup.*` | The popup. Text from pages is only ever set as text |
 
 The app accepts this connection by the extension's origin, which web pages can't
