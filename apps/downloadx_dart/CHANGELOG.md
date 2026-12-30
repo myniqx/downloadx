@@ -1,4 +1,4 @@
-## Unreleased
+## 0.4.0 (unreleased)
 
 - **Existing files are no longer overwritten.** A taken name becomes
   `name (1).ext`; `filename` reports the final name.

@@ -27,6 +27,10 @@
         "vitest": "^5.1.2",
       },
     },
+    "apps/dlx_extension": {
+      "name": "dlx-extension",
+      "version": "0.4.0",
+    },
     "apps/downloadx": {
       "name": "@downloadx/core",
       "version": "0.4.0",
@@ -271,6 +275,8 @@
     "defu": ["defu@6.1.7", "", {}, "sha512-7z22QmUWiQ/2d0KkdYmANbRUVABpZ9SNYyH5vx6PZ+nE5bcC0l7uFvEfHlyld/HcGBFTL536ClDt3DEcSlEJAQ=="],
 
     "detect-libc": ["detect-libc@2.1.2", "", {}, "sha512-Btj2BOOO83o3WyH59e8MgXsxEQVcarkUOpEYrubB0urwnN10yQ364rsiByU11nZlqWYZm05i/of7io4mzihBtQ=="],
+
+    "dlx-extension": ["dlx-extension@workspace:apps/dlx_extension"],
 
     "empathic": ["empathic@2.1.0", "", {}, "sha512-AnfC1ATldl49/cvZdLPDjBfrRNwbDO05aibiOtzQu3qtlbJtomNLhF30HEtn/7iBz50dlMECqATo3fG0LrdEgw=="],
 

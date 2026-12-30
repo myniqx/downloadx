@@ -86,7 +86,7 @@ class McpService extends ChangeNotifier {
       const Implementation(
         name: 'dlx',
         title: 'dlx downloads',
-        version: '1.0.0',
+        version: '0.4.0',
       ),
       options: const McpServerOptions(
         instructions:
