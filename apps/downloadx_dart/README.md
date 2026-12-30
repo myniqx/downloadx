@@ -44,11 +44,27 @@ Everything the TypeScript core supports is supported here:
   registers each as a separate idle download so the caller picks the one to
   start. Segment concatenation is handled by the optional `concatSegments` hook
   on `DownloadxIo` (ffmpeg recommended); without it a binary fallback produces
-  a raw `.ts`.
+  a raw `.ts`. Init sections (`#EXT-X-MAP`) and byte ranges are supported; live
+  and encrypted streams fail with a clear error.
 - **Observability** — a synchronous typed event API, an NDJSON diagnostic
   journal sidecar, and `describe()` / `describeText()` reports.
 - **Unknown sizes handled** — downloads with no `Content-Length` stream to EOF
   in a single chunk.
+
+### Behaviour worth knowing
+
+- **Existing files are never overwritten.** If the target name is taken, the file
+  is saved as `name (1).ext`, `name (2).ext`, ... and `filename` is updated.
+- Filenames suggested by the server are sanitised: directories are dropped and
+  characters that are invalid on any major platform are replaced.
+- `Authorization`, `Cookie` and `Proxy-Authorization` are not sent when a
+  redirect or playlist points to a different host. Subdomains of the original
+  host keep them. Header values never appear in logs.
+- When a redirected (for example signed) URL expires during a transfer, the
+  original URL is probed again and the download continues with the new link.
+- A connection that closes before all bytes arrived counts as a transient error.
+  Retries are only used up by attempts that bring no progress, and
+  `Retry-After` is respected (up to 5 minutes).
 
 The meta sidecar (`schemaVersion`, field names, the `unknownSize` sentinel, the
 URL→id hash) is byte-compatible with the TypeScript implementation, so a
@@ -101,13 +117,16 @@ autostart).
 | `speedLimit`        | `0`            | Manager-wide bytes/sec cap shared by all downloads. `0` = off.    |
 | `requestTimeout`    | `30000`        | Network **idle** timeout (ms).                                    |
 | `headers`           | `{}`           | Default HTTP headers.                                             |
+| `chunkMode`         | `auto`         | `auto` or `single` (never split); `fixed` acts like `auto`.       |
 | `journal`           | `false`        | Write an NDJSON event journal next to the meta file.              |
 
 ### Manager (`DownloadX`)
 
 - `addUrl(url, [options])` → `Future<Download>` — options include `filename`,
   `description`, `metadata`, `headers`, `targetPath`, `speedLimit`,
-  `targetChunkCount`, `minChunkSize`, `journal`, `id`, `autoStart`
+  `chunkMode`, `targetChunkCount`, `minChunkSize`, `maxRetries`, `retryDelay`,
+  `retryBackoff`, `journal`, `id`, `autoStart`. Overrides are persisted, so they
+  survive a restart.
 - `start([id])` / `pause([id])` / `clear([id])`
 - `list()` / `getDownload(id)` / `describeAll()`
 - `setMaxParallel(n)` / `setTargetPath(p)`
@@ -117,12 +136,15 @@ autostart).
   `setJournal(bool?, {override})` — `null` resets to the built-in default;
   `override: true` forces the value onto every download regardless of their
   current per-download setting
-- `setHeaders(Map<String, String?>?)` — merge HTTP headers into the global
-  config; `null` values in the map remove that key; pass `null` to clear all
+- `setHeaders(Map<String, String?>)` — merge HTTP headers into the global
+  config; `null` values in the map remove that key. Use `clearHeaders()` to
+  remove all of them.
 
 ### `Download`
 
 - `start()` / `pause()` / `cancel()` / `clear()`
+- `isRunning` / `isStopping` / `whenIdle()` — whether a run is active, whether a
+  pause or cancel is still taking effect, and a future for the end of the run
 - `setSpeedLimit(int?)` / `setTargetPath(String?)` /
   `setTargetChunkCount(int?)` / `setMinChunkSize(int?)` / `setJournal(bool?)` —
   `null` clears the per-download override and reverts to the global value
@@ -140,8 +162,8 @@ autostart).
 - `describe()` / `describeText()`
 - `emitter` — the typed event API
 
-> **Part file location:** the in-progress `.part` file is written to
-> `{cachePath}/{id}.part`. Changing the filename mid-download never loses
+> **Part file location:** the in-progress file is written to
+> `{cachePath}/{id}.downloadx.part`. Changing the filename mid-download never loses
 > the downloaded bytes. The file is moved to `{targetPath}/{filename}` only
 > on successful completion.
 
@@ -160,15 +182,16 @@ for everything. All events are also relayed on the manager's `emitter`.
 | `StateChangeEvent`    | `previous, current`                                                       |
 | `ErrorEvent`          | `chunkId?, error, fatal`                                                  |
 | `CompletedEvent`      | `filename, totalBytes, durationMs`                                        |
-| `DiagnosticEvent`     | `payload` (a `DiagnosticPayload`: level, code, message, timestamp, data?) |
+| `LogEvent`            | `timestamp, level, message`; identical to the journal lines               |
 
 ### Custom I/O
 
 Implement `DownloadxIo` to target a different backend (web, S3, a database, an
 in-memory mock for tests). `writeChunk` must support random-access offset
 writes **without truncating**. The optional `truncate` / `appendFile` /
-`fileSize` / `concatSegments` getters each unlock a feature when non-null:
-pre-allocation / journal / size verification / HLS concat.
+`fileSize` / `copyFile` / `concatSegments` getters each unlock a feature when
+non-null: pre-allocation / journal / size verification / moving finished files
+across devices without loading them into memory / HLS concat.
 
 #### `concatSegments` — HLS segment concatenation
 
