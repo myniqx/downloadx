@@ -81,9 +81,15 @@ export class DownloadX implements DlxContext {
    * it never reached the probe stage.
    */
   async addUrl(url: string, options: DownloadOptions = {}): Promise<Download> {
-    const id = options.id ?? hashUrl(url);
+    let id = options.id ?? hashUrl(url);
     await this.clearing.get(id);
-    const existing = this.downloads.get(id);
+    let existing = this.downloads.get(id);
+    // The id may belong to a download that has moved on to another address.
+    while (options.id === undefined && existing !== undefined && existing.url !== url) {
+      id = hashUrl(id);
+      await this.clearing.get(id);
+      existing = this.downloads.get(id);
+    }
     if (existing) return existing;
     const download = new Download(id, url, options, this);
     const unrelay = download.emitter.pipeTo(this.emitter, RELAYED_EVENTS);
@@ -109,6 +115,24 @@ export class DownloadX implements DlxContext {
       this.enqueue(d);
     }
     this.pump();
+  }
+
+  /** Ids of the downloads waiting for a free slot, next one first. */
+  get queued(): string[] {
+    return this.queue.map((d) => d.id);
+  }
+
+  /**
+   * Move a waiting download to `position` in the queue, 0 being next. Returns
+   * false when it isn't waiting.
+   */
+  moveInQueue(id: string, position: number): boolean {
+    const from = this.queue.findIndex((d) => d.id === id);
+    if (from === -1) return false;
+    const [download] = this.queue.splice(from, 1);
+    const to = Math.min(Math.max(position, 0), this.queue.length);
+    this.queue.splice(to, 0, download!);
+    return true;
   }
 
   /** Pause one (or all, when `id` omitted) downloads. */

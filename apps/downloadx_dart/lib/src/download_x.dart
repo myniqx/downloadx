@@ -64,9 +64,15 @@ class DownloadX implements DlxContext {
   @override
   Future<Download> addUrl(String url,
       [DownloadOptions options = const DownloadOptions()]) async {
-    final id = options.id ?? _hashUrl(url);
+    var id = options.id ?? _hashUrl(url);
     await _clearing[id];
-    final existing = _downloads[id];
+    var existing = _downloads[id];
+    // The id may belong to a download that has moved on to another address.
+    while (options.id == null && existing != null && existing.url != url) {
+      id = _hashUrl(id);
+      await _clearing[id];
+      existing = _downloads[id];
+    }
     if (existing != null) return existing;
     final download = Download(id, url, options, this);
     final unrelay = download.emitter.pipeTo(emitter);
@@ -93,6 +99,19 @@ class DownloadX implements DlxContext {
       _enqueue(d);
     }
     _pump();
+  }
+
+  /// Ids of the downloads waiting for a free slot, next one first.
+  List<String> get queued => [for (final d in _queue) d.id];
+
+  /// Move a waiting download to [position] in the queue, 0 being next.
+  /// Returns false when it isn't waiting.
+  bool moveInQueue(String id, int position) {
+    final from = _queue.indexWhere((d) => d.id == id);
+    if (from == -1) return false;
+    final download = _queue.removeAt(from);
+    _queue.insert(position.clamp(0, _queue.length), download);
+    return true;
   }
 
   /// Pause one (or all, when [id] omitted) downloads.

@@ -154,6 +154,8 @@ autostart).
   `null` clears the per-download override and reverts to the global value
 - `setChunkMode(ChunkMode?)` / `setMaxRetries(int?)` / `setRetryDelay(int?)` /
   `setRetryBackoff(num?)` — same rule
+- `setUrl(String)` — continue from a new address of the same file, for example
+  after a signed link expired; only while it isn't running or completed
 - `setFilename(String?)` — override the final filename; `null` reverts to the
   probe/URL-derived name
 - `setDescription(String?)` — attach a free-form note; `null` clears it

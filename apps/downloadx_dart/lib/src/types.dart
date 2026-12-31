@@ -476,8 +476,8 @@ class MetaFile {
   /// Unique download identifier.
   final String id;
 
-  /// Original request URL.
-  final String url;
+  /// Request URL.
+  String url;
 
   /// Final URL after redirects (filled after probe).
   String? finalUrl;

@@ -293,7 +293,7 @@ export interface ProbeResult {
 export interface MetaFile {
   readonly schemaVersion: number;
   readonly id: string;
-  readonly url: string;
+  url: string;
   finalUrl: string | null;
   filename: string | null;
   totalSize: number | null;

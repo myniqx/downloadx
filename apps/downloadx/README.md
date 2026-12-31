@@ -231,6 +231,8 @@ they were first written.
   reverts to the global value
 - `setChunkMode(mode | null)` / `setMaxRetries(n | null)` /
   `setRetryDelay(ms | null)` / `setRetryBackoff(n | null)` — same rule
+- `setUrl(url)` — continue from a new address of the same file, for example
+  after a signed link expired; only while it isn't running or completed
 - `setFilename(name | null)` — override the final filename; `null` reverts to
   the probe/URL-derived name
 - `setDescription(text | null)` — attach a free-form note to this download

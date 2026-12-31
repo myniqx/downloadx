@@ -28,6 +28,7 @@ export const KEY_LOGS = {
   'config.maxRetries':       'Max retries changed: {old} → {new}',
   'config.retryDelay':       'Retry delay changed: {old} → {new}',
   'config.retryBackoff':     'Retry backoff changed: {old} → {new}',
+  'config.url':               'Address changed: {old} → {new}',
   'config.filename':          'Filename changed: {old} → {new}',
   'config.description':       'Description changed: {old} → {new}',
   'config.metadata':          'Metadata updated: {patch}',

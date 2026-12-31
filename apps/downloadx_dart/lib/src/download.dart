@@ -32,7 +32,9 @@ class _RecoveryState {
 /// Orchestrates the probe → meta → chunk lifecycle for a single download.
 class Download implements GlobalConfig {
   final String id;
-  final String url;
+
+  /// Where the file comes from; see [setUrl].
+  String get url => _meta.url;
   final EventEmitter emitter = EventEmitter();
   final DownloadOptions options;
   final DlxContext _context;
@@ -122,7 +124,7 @@ class Download implements GlobalConfig {
   Download(String id, String url, DownloadOptions options, DlxContext context)
       : this._(id, url, options, context, null, const []);
 
-  Download._(this.id, this.url, this.options, this._context,
+  Download._(this.id, String url, this.options, this._context,
       MetaFile? initialMeta, List<LogEntry> initialLogs) {
     _throttle = Throttle(options.speedLimit ?? 0);
     _logs.addAll(initialLogs);
@@ -386,6 +388,22 @@ class Download implements GlobalConfig {
     final old = _meta.retryBackoff;
     _meta.retryBackoff = value;
     addLog(code: 'config.retryBackoff', params: {'old': old ?? 'global', 'new': value ?? 'global'});
+    _save();
+  }
+
+  /// Continue from another address of the same file, for example when a signed
+  /// link has expired. The next [start] keeps the progress if the server
+  /// describes the same file there, and starts over otherwise. Throws a
+  /// [StateError] while running and after completion.
+  void setUrl(String url) {
+    if (isRunning) throw StateError('Pause the download to change its url');
+    if (_state == DownloadState.completed) {
+      throw StateError('The download is already complete');
+    }
+    final old = _meta.url;
+    _meta.url = url;
+    _meta.finalUrl = null;
+    addLog(code: 'config.url', params: {'old': old, 'new': url});
     _save();
   }
 

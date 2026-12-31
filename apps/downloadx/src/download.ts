@@ -54,7 +54,6 @@ interface RecoveryState {
 
 export class Download implements GlobalConfig {
   readonly id: string;
-  readonly url: string;
   readonly emitter = new TypedEventEmitter<DownloadEventMap>();
   readonly options: DownloadOptions;
   private readonly _context: DlxContext;
@@ -126,6 +125,11 @@ export class Download implements GlobalConfig {
 
   // ---------------------------------------------------------------------------
 
+  /** Where the file comes from; see {@link setUrl}. */
+  get url(): string {
+    return this._meta.url;
+  }
+
   static fromMeta(meta: MetaFile, context: DlxContext, logs: PersistedLogEntry[] = []): Download {
     return new Download(meta.id, meta.url, {}, context, meta, logs);
   }
@@ -139,7 +143,6 @@ export class Download implements GlobalConfig {
     initialLogs: PersistedLogEntry[] = [],
   ) {
     this.id = id;
-    this.url = url;
     this.options = options;
     this._context = context;
     this.throttle = new Throttle(options.speedLimit ?? 0);
@@ -412,6 +415,22 @@ export class Download implements GlobalConfig {
     const old = this._meta.retryBackoff;
     this._meta.retryBackoff = value;
     this.addLog({ code: 'config.retryBackoff', params: { old: old ?? 'global', new: value ?? 'global' } });
+    this.save();
+  }
+
+  /**
+   * Continue from another address of the same file, for example when a signed
+   * link has expired. The next `start()` keeps the progress if the server
+   * describes the same file there, and starts over otherwise. Throws while
+   * running and after completion.
+   */
+  setUrl(url: string): void {
+    if (this.isRunning) throw new Error('Pause the download to change its url');
+    if (this._state === 'completed') throw new Error('The download is already complete');
+    const old = this._meta.url;
+    this._meta.url = url;
+    this._meta.finalUrl = null;
+    this.addLog({ code: 'config.url', params: { old, new: url } });
     this.save();
   }
 
