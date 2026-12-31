@@ -74,6 +74,18 @@ object AppHost : MethodChannel.MethodCallHandler {
             }
             "openFile" -> openFile(call.arguments as String, result)
             "openDownloads" -> openDownloads(result)
+            "openLink" -> launch(
+                Intent(Intent.ACTION_VIEW, Uri.parse(call.arguments as String)),
+                "This phone has no browser",
+                result,
+            )
+            "freeBytes" -> result.success(File(call.arguments as String).usableSpace)
+            "texts" -> {
+                TransferService.pauseAll = call.argument<String>("pauseAll")!!
+                TransferService.progressChannel = call.argument<String>("progress")!!
+                TransferService.resultChannel = call.argument<String>("results")!!
+                result.success(null)
+            }
             "scan" -> {
                 MediaScannerConnection.scanFile(
                     context, arrayOf(call.arguments as String), null, null,

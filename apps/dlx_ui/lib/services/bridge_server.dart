@@ -2,6 +2,10 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show ValueNotifier;
+
+import '../l10n/l10n.dart';
+import '../models/download_info.dart';
 import '../models/download_item.dart';
 import '../models/settings.dart';
 import 'download_service.dart';
@@ -42,7 +46,7 @@ class WindowRequest {
 ///
 ///  * the browser extension (`/`), recognised by its origin, which browsers
 ///    don't let web pages fake. It can add, pause and resume downloads, see
-///    their progress and bring the app's window up.
+///    their progress, open finished files and bring the app's window up.
 ///  * download windows (`/window`) and a second start of the app (`/show`),
 ///    which are our own processes and present [token].
 class BridgeServer {
@@ -50,12 +54,16 @@ class BridgeServer {
     this._service, {
     required this.onOpenWindow,
     required this.onShowApp,
+    this.onLink,
     String? token,
   }) : token = token ?? newToken();
 
   final DownloadService _service;
   final void Function(WindowRequest) onOpenWindow;
   final void Function() onShowApp;
+
+  /// A `dlx://` link that started the app a second time.
+  final void Function(String link)? onLink;
   final String token;
 
   HttpServer? _server;
@@ -67,7 +75,9 @@ class BridgeServer {
 
   final Set<WebSocket> _extensions = {};
   final Set<_WindowSession> _windows = {};
-  int get browserCount => _extensions.length;
+
+  /// Number of browsers with the extension that are connected.
+  final ValueNotifier<int> browsers = ValueNotifier(0);
   int get windowCount => _windows.length;
 
   final Map<String, WindowRequest> _requests = {};
@@ -117,7 +127,8 @@ class BridgeServer {
           _windows.add(session);
           unawaited(session.done.whenComplete(() => _windows.remove(session)));
         case '/show' when _isOurs(request) && request.method == 'POST':
-          onShowApp();
+          final link = await utf8.decodeStream(request);
+          link.isEmpty ? onShowApp() : onLink?.call(link);
           await request.response.close();
         default:
           request.response.statusCode = HttpStatus.forbidden;
@@ -142,7 +153,11 @@ class BridgeServer {
   void _addExtension(WebSocket socket) {
     socket.pingInterval = const Duration(seconds: 20);
     _extensions.add(socket);
-    void leave() => _extensions.remove(socket);
+    browsers.value = _extensions.length;
+    void leave() {
+      _extensions.remove(socket);
+      browsers.value = _extensions.length;
+    }
 
     _send(socket, {'type': 'handshake', 'serverType': 'ui', ..._options()});
     _send(socket, _progress());
@@ -161,6 +176,11 @@ class BridgeServer {
       'fileExtensions': _service.settings.fileTypes,
       'browseMonitor': _service.settings.browserMonitor,
       'takeOver': _service.settings.browserTakeOver,
+      'takeOverMinSize': _service.settings.takeOverMinSize,
+      'language': switch (_service.settings.language) {
+        '' => null,
+        final code => code,
+      },
     },
   };
 
@@ -178,14 +198,19 @@ class BridgeServer {
             null => null,
           },
           'speed': item.info.speed,
+          'totalBytes': item.info.totalBytes,
+          'canOpen':
+              item.info.phase == Phase.completed && item.info.streams.isEmpty,
         },
     ],
   };
 
   Future<void> _onExtensionMessage(WebSocket socket, Object? data) async {
     String? url;
+    Object? id;
     try {
       final msg = jsonDecode(data as String) as Map<String, dynamic>;
+      id = msg['id'];
       switch (msg['action']) {
         case 'add-url':
           url = msg['url'] as String;
@@ -203,6 +228,10 @@ class BridgeServer {
           await _service.pause(msg['id'] as String);
         case 'resume':
           await _service.start(msg['id'] as String);
+        case 'open':
+          await _service.openFile(msg['id'] as String);
+        case 'show-in-folder':
+          await _service.showInFolder(msg['id'] as String);
         case 'show':
           onShowApp();
         case 'list':
@@ -212,7 +241,8 @@ class BridgeServer {
       _send(socket, {
         'type': 'error',
         'url': url,
-        'message': describeError(err),
+        'id': ?id,
+        'message': tr(describeError(err)),
       });
     }
   }
@@ -248,7 +278,7 @@ class BridgeServer {
       _send(socket, {
         'type': 'error',
         'url': url,
-        'message': describeError(err),
+        'message': tr(describeError(err)),
       });
     }
   }
@@ -392,7 +422,16 @@ class _WindowSession {
       case 'follow':
         _follow(id);
       case 'start':
-        await _service.start(id);
+        await _service.start(id, now: args['now'] == true);
+      case 'changeAddress':
+        await _service.changeAddress(
+          id,
+          args['url'] as String,
+          headers: (args['headers'] as Map?)?.cast(),
+        );
+        _follow(id);
+      case 'freeSpace':
+        return _service.freeSpace(args['folder'] as String);
       case 'pause':
         await _service.pause(id);
       case 'restart':

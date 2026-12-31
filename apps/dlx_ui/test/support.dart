@@ -30,6 +30,9 @@ class FileServer {
   final List<HttpHeaders> requests = [];
   Completer<void>? _gate;
 
+  /// Names that get a 403 answer, like expired links.
+  final Set<String> refused = {};
+
   void hold() => _gate ??= Completer();
   void release() {
     _gate?.complete();
@@ -43,6 +46,10 @@ class FileServer {
     requests.add(request.headers);
     final response = request.response;
     try {
+      if (refused.contains(request.uri.pathSegments.last)) {
+        response.statusCode = 403;
+        return;
+      }
       final size = int.tryParse(request.uri.pathSegments.first);
       if (size == null) {
         response.statusCode = 404;
@@ -78,13 +85,14 @@ class FileServer {
 /// A service with its own folders. Returned folders are real, `files` is where
 /// downloads go.
 Future<({DownloadService service, Directory support, Directory files})>
-openService({Directory? root}) async {
+openService({Directory? root, DateTime Function() now = DateTime.now}) async {
   final dir = root ?? await tempDir();
   final support = Directory('${dir.path}/support')..createSync();
   final files = Directory('${dir.path}/files')..createSync();
   final service = await DownloadService.open(
     supportDir: support.path,
     downloadsDir: files.path,
+    now: now,
   );
   addTearDown(service.shutdown);
   return (service: service, support: support, files: files);

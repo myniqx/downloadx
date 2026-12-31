@@ -201,8 +201,6 @@ void main() {
     final (service: next, files: _, support: _) = await openService(root: root);
     expect(next.settings.maxRetries, 8);
     expect(next.settings.mcpToken, service.settings.mcpToken);
-    expect(next.phase(id), Phase.paused);
-    await next.start(id);
     await next.reaches(id, Phase.completed);
     expect(File('${files.path}/a.bin').lengthSync(), 5000);
   });
@@ -263,5 +261,146 @@ void main() {
       ).toJson().toString(),
       info.toJson().toString(),
     );
+  });
+
+  test('continues after a restart what was active', () async {
+    final root = await tempDir();
+    final (:service, files: _, support: _) = await openService(root: root);
+    await service.updateSettings({'maxParallel': 1});
+    server.hold();
+    final a = await service.add(AddRequest(url: server.url(5000, 'a')));
+    final b = await service.add(AddRequest(url: server.url(5000, 'b')));
+    final c = await service.add(AddRequest(url: server.url(5000, 'c')));
+    await service.reaches(a.id, Phase.downloading);
+    await service.pause(b.id);
+    await service.shutdown();
+
+    final (service: next, files: _, support: _) = await openService(root: root);
+    await next.reaches(a.id, Phase.downloading);
+    expect(next.phase(b.id).canStart, isTrue);
+    expect(next.phase(c.id), Phase.queued);
+    await next.updateSettings({'resumeOnStart': false});
+    await next.shutdown();
+
+    final (service: last, files: _, support: _) = await openService(root: root);
+    expect(last.phase(a.id).canStart, isTrue);
+  });
+
+  test('the order of the queue can be changed', () async {
+    final (:service, files: _, support: _) = await openService();
+    await service.updateSettings({'maxParallel': 1});
+    server.hold();
+    final ids = [
+      for (final name in ['a', 'b', 'c', 'd'])
+        (await service.add(AddRequest(url: server.url(5000, name)))).id,
+    ];
+    await service.reaches(ids[0], Phase.downloading);
+    expect(service.waiting, ids.sublist(1));
+    service.moveInQueue(ids[3], 0);
+    expect(service.waiting, [ids[3], ids[1], ids[2]]);
+    expect(() => service.moveInQueue(ids[0], 0), requestError('not waiting'));
+  });
+
+  test('waits for the scheduled hours', () async {
+    var time = DateTime(2026, 1, 1, 12);
+    final (:service, files: _, support: _) = await openService(now: () => time);
+    await service.updateSettings({
+      'scheduleOn': true,
+      'scheduleFrom': 13 * 60,
+      'scheduleTo': 14 * 60,
+    });
+    final a = await service.add(AddRequest(url: server.url(100, 'a')));
+    final b = await service.add(AddRequest(url: server.url(100, 'b')));
+    expect(service.phase(a.id), Phase.queued);
+    expect(service.item(a.id)!.info.startsAt, '13:00');
+    expect(service.waiting, [a.id, b.id]);
+    service.moveInQueue(b.id, 0);
+    expect(service.waiting, [b.id, a.id]);
+
+    await service.start(a.id, now: true);
+    await service.reaches(a.id, Phase.completed);
+    expect(service.phase(b.id), Phase.queued);
+
+    time = DateTime(2026, 1, 1, 13);
+    await service.reaches(b.id, Phase.completed);
+
+    server.hold();
+    final c = await service.add(AddRequest(url: server.url(5000, 'c')));
+    await service.reaches(c.id, Phase.downloading);
+    time = DateTime(2026, 1, 1, 14);
+    await service.reaches(c.id, Phase.queued);
+    await service.pause(c.id);
+    await service.reaches(c.id, Phase.paused);
+  });
+
+  test('is slower during the slow hours', () async {
+    var time = DateTime(2026, 1, 1, 8);
+    final (:service, files: _, support: _) = await openService(now: () => time);
+    await service.updateSettings({'slowOn': true, 'slowLimit': 1000});
+    expect(service.speedLimit, 0);
+    time = DateTime(2026, 1, 1, 9);
+    await until(() => service.speedLimit == 1000, 'the limit');
+    await service.updateSettings({'speedLimit': 500});
+    expect(service.speedLimit, 500);
+  });
+
+  test('sorts files into folders by their kind', () async {
+    final (:service, :files, support: _) = await openService();
+    await service.updateSettings({
+      'sortByType': true,
+      'typeFolders': {'video': 'Films'},
+    });
+    Future<void> goesTo(String name, String folder, [Object? own]) async {
+      final (:id, existed: _) = await service.add(
+        AddRequest(url: server.url(300, name), settings: {'targetPath': ?own}),
+      );
+      await service.reaches(id, Phase.completed);
+      expect(File('$folder/$name').existsSync(), isTrue, reason: name);
+      expect(service.pathOf(id), '$folder/$name');
+    }
+
+    await goesTo('a.mkv', '${files.path}/Films');
+    await goesTo('a.zip', '${files.path}/Archives');
+    await goesTo('a.unknown', files.path);
+    await goesTo('b.zip', '${files.path}/own', '${files.path}/own');
+  });
+
+  test('an expired link is replaced by a new one', () async {
+    final (:service, :files, support: _) = await openService();
+    server.hold();
+    final (:id, existed: _) = await service.add(
+      AddRequest(
+        url: '${server.url(1000000, 'a.zip')}?token=1',
+        settings: const {'targetChunkCount': 1, 'maxRetries': 0},
+      ),
+    );
+    await until(
+      () => service.item(id)!.info.downloadedBytes > 0,
+      'the first bytes',
+    );
+    await service.pause(id);
+    server.release();
+
+    final fresh = '${server.url(1000000, 'a.zip')}?token=2';
+    final found = await service.probe(fresh, const {});
+    expect(found.continues, id);
+    expect(
+      (await service.probe(server.url(999999, 'a.zip'), {})).continues,
+      null,
+    );
+
+    await service.changeAddress(id, fresh);
+    await service.reaches(id, Phase.completed);
+    expect(service.item(id)!.info.url, fresh);
+    expect(File('${files.path}/a.zip').lengthSync(), 1000000);
+    await expectLater(
+      service.changeAddress(id, server.url(1, 'x')),
+      requestError('already finished'),
+    );
+  });
+
+  test('knows the free space', () async {
+    final (:service, :files, support: _) = await openService();
+    expect(await service.freeSpace('${files.path}/new/folder'), greaterThan(0));
   });
 }

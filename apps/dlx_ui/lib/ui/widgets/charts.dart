@@ -3,6 +3,7 @@ import 'dart:math';
 import 'package:downloadx/downloadx.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../l10n/l10n.dart';
 import '../../models/download_info.dart';
 import '../../services/speed_history.dart';
 import '../../util/format.dart';
@@ -28,7 +29,7 @@ class DownloadBar extends StatelessWidget {
         info.chunks.isNotEmpty &&
         info.phase != Phase.completed;
     return Semantics(
-      label: 'Progress',
+      label: tr('Progress'),
       value: formatPercent(info.progress),
       child: ClipRRect(
         borderRadius: BorderRadius.circular(height / 2),
@@ -119,7 +120,9 @@ class SpeedChart extends StatelessWidget {
       peak = max(peak, f.values.fold(0, (a, b) => a + b));
     }
     return Semantics(
-      label: 'Speed over time, highest ${formatSpeed(peak)}',
+      label: tr('Speed over time, highest {speed}', {
+        'speed': formatSpeed(peak),
+      }),
       child: SizedBox(
         height: height,
         child: Stack(
@@ -248,7 +251,7 @@ class ConnectionList extends StatelessWidget {
           ..sort((a, b) => a.offset.compareTo(b.offset));
     if (active.isEmpty) {
       return Text(
-        'No open connections',
+        tr('No open connections'),
         style: TextSizes.small.copyWith(color: colors.muted),
       );
     }
@@ -289,7 +292,7 @@ class ConnectionList extends StatelessWidget {
           ),
         if (active.length > _shown)
           Text(
-            'and ${active.length - _shown} more',
+            tr('and {n} more', {'n': active.length - _shown}),
             style: TextSizes.small.copyWith(color: colors.muted),
           ),
       ],
@@ -306,15 +309,15 @@ class ConnectionList extends StatelessWidget {
         };
 
   String _label(ChunkSnapshot c) {
-    if (c.status == ChunkStatus.failed) return 'failed';
+    if (c.status == ChunkStatus.failed) return tr('failed');
     final speed = formatSpeed(info.chunkSpeeds[c.id] ?? 0);
     final note = c.retries > 0
-        ? 'retry ${c.retries}'
+        ? tr('retry {n}', {'n': c.retries})
         : c.quality == ChunkQuality.good
         ? null
         : c.quality == ChunkQuality.poor
-        ? 'slow'
-        : 'stalled';
+        ? tr('slow')
+        : tr('stalled');
     return note == null ? speed : '$note · $speed';
   }
 }

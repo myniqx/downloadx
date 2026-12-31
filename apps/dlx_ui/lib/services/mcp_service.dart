@@ -317,6 +317,44 @@ class McpService extends ChangeNotifier {
       required: ['id'],
     );
     tool(
+      'change_address',
+      'Continues an unfinished download from a new URL of the same file, for '
+          'example when a signed link has expired. Progress is kept if the '
+          'server has the same file there.',
+      {
+        ...id,
+        'url': {'type': 'string', 'description': 'http or https address'},
+        'headers': _downloadProperties['headers'],
+      },
+      (args) async {
+        final target = args['id'] as String;
+        await _service.changeAddress(
+          target,
+          args['url'] as String,
+          headers: (args['headers'] as Map?)?.map(
+            (k, v) => MapEntry('$k', '$v'),
+          ),
+        );
+        return _summaryOf(target);
+      },
+      required: ['id', 'url'],
+      openWorld: true,
+    );
+    tool(
+      'move_in_queue',
+      'Moves a queued download to another position; 0 runs next. Returns the '
+          'ids in their new order.',
+      {
+        ...id,
+        'position': {'type': 'integer', 'minimum': 0},
+      },
+      (args) async {
+        _service.moveInQueue(args['id'] as String, args['position'] as int);
+        return _service.waiting;
+      },
+      required: ['id', 'position'],
+    );
+    tool(
       'get_settings',
       'The global settings used by all downloads that do not set their own.',
       {},

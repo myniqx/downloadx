@@ -108,6 +108,11 @@ class TransferService : Service() {
         private var text = ""
         private var percent: Int? = null
 
+        /** Texts in the language of the app, set by Dart. */
+        var pauseAll = "Pause all"
+        var progressChannel = "Progress"
+        var resultChannel = "Finished and failed downloads"
+
         fun show(context: Context, title: String, text: String, percent: Int?) {
             this.title = title
             this.text = text
@@ -165,7 +170,7 @@ class TransferService : Service() {
                 .addAction(
                     Notification.Action.Builder(
                         Icon.createWithResource(context, R.drawable.ic_notification),
-                        "Pause all",
+                        pauseAll,
                         command(context, ACTION_PAUSE),
                     ).build(),
                 )
@@ -204,16 +209,16 @@ class TransferService : Service() {
         private fun notifications(context: Context): NotificationManager {
             val manager = context.getSystemService(NotificationManager::class.java)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                // Creating an existing channel changes nothing.
+                // Creating an existing channel changes at most its name.
                 manager.createNotificationChannel(
                     NotificationChannel(
-                        PROGRESS_CHANNEL, "Progress", NotificationManager.IMPORTANCE_LOW,
+                        PROGRESS_CHANNEL, progressChannel, NotificationManager.IMPORTANCE_LOW,
                     ),
                 )
                 manager.createNotificationChannel(
                     NotificationChannel(
                         RESULT_CHANNEL,
-                        "Finished and failed downloads",
+                        resultChannel,
                         NotificationManager.IMPORTANCE_DEFAULT,
                     ),
                 )

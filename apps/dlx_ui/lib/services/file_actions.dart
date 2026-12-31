@@ -37,6 +37,18 @@ Future<void> revealPath(String path) async {
   });
 }
 
+/// Opens a web page in the browser.
+Future<void> openLink(String url) async {
+  // Addresses come from web pages: nothing but pages may be opened.
+  if (!{'http', 'https'}.contains(Uri.tryParse(url)?.scheme)) return;
+  if (Platform.isAndroid) return androidOpenLink(url);
+  await _run(switch (Platform.operatingSystem) {
+    'windows' => ('rundll32.exe', ['url.dll,FileProtocolHandler', url]),
+    'macos' => ('open', [url]),
+    _ => ('xdg-open', [url]),
+  });
+}
+
 Future<void> _run((String, List<String>) command) async {
   final (program, args) = command;
   try {

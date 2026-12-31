@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../../l10n/l10n.dart';
 import '../../services/download_service.dart';
 import '../theme.dart';
 
@@ -11,7 +12,7 @@ Future<void> guard(BuildContext context, Future<void> Function() action) async {
   } catch (err) {
     messenger
       ..clearSnackBars()
-      ..showSnackBar(SnackBar(content: Text(describeError(err))));
+      ..showSnackBar(SnackBar(content: Text(tr(describeError(err)))));
   }
 }
 
@@ -35,7 +36,7 @@ Future<bool> confirm(
       actions: [
         TextButton(
           onPressed: () => Navigator.pop(context, false),
-          child: const Text('Cancel'),
+          child: Text(tr('Cancel')),
         ),
         FilledButton(
           style: ButtonStyle(
@@ -127,4 +128,97 @@ class EmptyState extends StatelessWidget {
       ),
     );
   }
+}
+
+/// An entry of a menu whose values are what to run.
+PopupMenuItem<VoidCallback> menuEntry(
+  BuildContext context,
+  IconData icon,
+  String label,
+  VoidCallback run,
+) => PopupMenuItem(
+  value: run,
+  height: 38,
+  child: Row(
+    children: [
+      Icon(icon, size: 17, color: context.colors.muted),
+      const SizedBox(width: Gap.m),
+      Text(label),
+    ],
+  ),
+);
+
+/// A setting: what it is, a word about it, and its control.
+class SettingLine extends StatelessWidget {
+  const SettingLine({
+    super.key,
+    required this.label,
+    required this.control,
+    this.help,
+  });
+  final String label;
+  final String? help;
+  final Widget control;
+
+  @override
+  Widget build(BuildContext context) {
+    return Labeled(
+      label: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(label, style: TextSizes.body),
+          if (help != null)
+            Text(
+              help!,
+              style: TextSizes.small.copyWith(color: context.colors.muted),
+            ),
+        ],
+      ),
+      control: control,
+    );
+  }
+}
+
+/// Puts a control next to its label, or below it when there is no room or it
+/// needs the whole width.
+class Labeled extends StatelessWidget {
+  const Labeled({
+    super.key,
+    required this.label,
+    required this.control,
+    this.below = false,
+  });
+
+  final Widget label;
+  final Widget control;
+  final bool below;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.symmetric(vertical: Gap.s),
+    child: LayoutBuilder(
+      builder: (context, space) {
+        // On a phone, only a switch fits next to the text.
+        final narrow = space.maxWidth < 380 && control is! Switch;
+        return below || narrow
+            ? Column(
+                crossAxisAlignment: below
+                    ? CrossAxisAlignment.stretch
+                    : CrossAxisAlignment.start,
+                children: [
+                  label,
+                  const SizedBox(height: Gap.s),
+                  control,
+                ],
+              )
+            : Row(
+                children: [
+                  Expanded(child: label),
+                  const SizedBox(width: Gap.l),
+                  control,
+                ],
+              );
+      },
+    ),
+  );
 }

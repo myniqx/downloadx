@@ -2,6 +2,8 @@
 /// like in the CLI, so what is shown can be typed in again.
 library;
 
+import '../l10n/l10n.dart';
+
 String formatBytes(num bytes) {
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
   var value = bytes.toDouble();
@@ -18,12 +20,12 @@ String formatSpeed(num bytesPerSec) => '${formatBytes(bytesPerSec)}/s';
 
 String formatDuration(int ms) {
   final secs = (ms / 1000).round();
-  if (secs < 60) return '${secs}s';
+  if (secs < 60) return tr('{s}s', {'s': secs});
   final mins = secs ~/ 60;
-  if (mins < 60) return '${mins}m ${secs % 60}s';
+  if (mins < 60) return tr('{m}m {s}s', {'m': mins, 's': secs % 60});
   final hours = mins ~/ 60;
-  if (hours < 24) return '${hours}h ${mins % 60}m';
-  return '${hours ~/ 24}d ${hours % 24}h';
+  if (hours < 24) return tr('{h}h {m}m', {'h': hours, 'm': mins % 60});
+  return tr('{d}d {h}h', {'d': hours ~/ 24, 'h': hours % 24});
 }
 
 /// Rounds down: 100% means done.

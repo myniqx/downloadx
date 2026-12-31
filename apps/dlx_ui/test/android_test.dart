@@ -112,7 +112,10 @@ void main() {
     );
     await service.whenSettled(id);
     expect(service.item(id)!.info.phase, Phase.failed);
-    expect((sent('notify').single as Map)['text'], contains('404'));
+    expect(
+      (sent('notify').single as Map)['text'],
+      contains('no longer at this address'),
+    );
     expect(sent('scan'), isEmpty);
   });
 

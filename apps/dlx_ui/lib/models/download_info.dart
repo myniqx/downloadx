@@ -1,5 +1,6 @@
 import 'package:downloadx/downloadx.dart';
 
+import '../l10n/l10n.dart';
 import '../services/speed_meter.dart';
 
 /// What the user sees as the state of a download. Adds `queued` to the engine's
@@ -14,8 +15,9 @@ enum Phase {
   failed('Failed'),
   cancelled('Cancelled');
 
-  const Phase(this.label);
-  final String label;
+  const Phase(this._label);
+  final String _label;
+  String get label => tr(_label);
 
   bool get isRunning => this == connecting || this == downloading;
   bool get canPause => isRunning || this == queued;
@@ -47,6 +49,9 @@ class DownloadInfo {
   final int? etaMs;
   final int elapsedMs;
   final int addedAt;
+
+  /// "01:00" while it waits for the scheduled hours to begin.
+  final String? startsAt;
   final int? completedAt;
   final String? error;
   final String? description;
@@ -82,6 +87,7 @@ class DownloadInfo {
     required this.etaMs,
     required this.elapsedMs,
     required this.addedAt,
+    this.startsAt,
     required this.completedAt,
     required this.error,
     required this.description,
@@ -101,6 +107,7 @@ class DownloadInfo {
   factory DownloadInfo.of(
     Download d, {
     required bool queued,
+    String? startsAt,
     SpeedMeter? speeds,
     Map<String, String> streams = const {},
   }) {
@@ -125,6 +132,7 @@ class DownloadInfo {
       },
       elapsedMs: desc.elapsedMs,
       addedAt: desc.addedAt,
+      startsAt: startsAt,
       completedAt: desc.completedAt,
       error: desc.errorMessage?.replaceFirst(RegExp('^probe: '), ''),
       description: desc.description,
@@ -201,6 +209,7 @@ class DownloadInfo {
     'etaMs': etaMs,
     'elapsedMs': elapsedMs,
     'addedAt': addedAt,
+    'startsAt': startsAt,
     'completedAt': completedAt,
     'error': error,
     'description': description,
@@ -228,6 +237,7 @@ class DownloadInfo {
     etaMs: j['etaMs'] as int?,
     elapsedMs: j['elapsedMs'] as int,
     addedAt: j['addedAt'] as int,
+    startsAt: j['startsAt'] as String?,
     completedAt: j['completedAt'] as int?,
     error: j['error'] as String?,
     description: j['description'] as String?,

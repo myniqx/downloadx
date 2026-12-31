@@ -2,9 +2,9 @@ import 'package:dlx_ui/models/download_info.dart';
 import 'package:dlx_ui/models/download_item.dart';
 import 'package:dlx_ui/models/settings.dart';
 import 'package:dlx_ui/services/downloads_api.dart';
-import 'package:dlx_ui/ui/home_screen.dart';
 import 'package:dlx_ui/ui/theme.dart';
 import 'package:dlx_ui/ui/widgets/add_form.dart';
+import 'package:dlx_ui/ui/widgets/download_row.dart';
 import 'package:dlx_ui/ui/widgets/download_view.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -23,7 +23,8 @@ class FakeApi implements DownloadsApi {
 
   @override
   Future<ProbeSummary> probe(String url, Map<String, String> headers) async =>
-      const ProbeSummary(
+      ProbeSummary(
+        continues: continues,
         filename: 'server.iso',
         totalBytes: 2048,
         acceptsRanges: false,
@@ -36,7 +37,18 @@ class FakeApi implements DownloadsApi {
   Future<void> configure(String id, Map<String, Object?> settings) async =>
       configured = settings;
   @override
-  Future<void> start(String id) async => calls.add('start $id');
+  Future<void> start(String id, {bool now = false}) async =>
+      calls.add('start $id${now ? ' now' : ''}');
+  @override
+  Future<void> changeAddress(
+    String id,
+    String url, {
+    Map<String, String>? headers,
+  }) async => calls.add('address $id $url');
+  @override
+  Future<int?> freeSpace(String folder) async => free;
+  int? free;
+  String? continues;
   @override
   Future<void> pause(String id) async => calls.add('pause $id');
   @override
@@ -219,6 +231,7 @@ void main() {
         settings: settings,
         prefill: prefill,
         onCancel: () {},
+        onAddedMany: (_) {},
         onAdded: (id, {required existed}) => onAdded?.call(id),
       ),
     );
@@ -261,6 +274,92 @@ void main() {
       expect(api.added!.settings['headers'], {'Cookie': 'a=b'});
       expect(api.added!.settings['metadata'], {'source': 'browser'});
     });
+  });
+
+  group('add form, more', () {
+    Future<void> showForm(
+      WidgetTester tester, {
+      ValueChanged<int>? onAddedMany,
+      ValueChanged<String>? onAdded,
+      Settings settings = const Settings(
+        targetPath: '/downloads',
+        mcpToken: '',
+      ),
+    }) => show(
+      tester,
+      AddDownloadForm(
+        api: api,
+        settings: settings,
+        onCancel: () {},
+        onAddedMany: onAddedMany ?? (_) {},
+        onAdded: (id, {required existed}) => onAdded?.call(id),
+      ),
+    );
+    Future<void> enter(WidgetTester tester, String text) async {
+      await tester.enterText(find.byType(EditableText).first, text);
+      await tester.pump(const Duration(seconds: 1));
+    }
+
+    testWidgets('adds a pasted list', (tester) async {
+      int? added;
+      await showForm(tester, onAddedMany: (n) => added = n);
+      await enter(tester, 'https://a.com/1\nhttps://a.com/2\nhttps://a.com/1');
+      expect(find.text('File name'), findsNothing);
+      await tester.tap(find.text('Download 2'));
+      await tester.pumpAndSettle();
+      expect(added, 2);
+      expect(api.added!.url, 'https://a.com/2');
+    });
+
+    testWidgets('warns when the disk is too small', (tester) async {
+      api.free = 1024;
+      await showForm(tester);
+      await enter(tester, 'https://a.com/1');
+      expect(
+        find.text('Not enough space: 2.0 KB needed, 1.0 KB free.'),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets('continues an unfinished download', (tester) async {
+      api.continues = 'old';
+      String? opened;
+      await showForm(tester, onAdded: (id) => opened = id);
+      await enter(tester, 'https://a.com/1');
+      await tester.tap(find.text('Continue it with this address'));
+      await tester.pumpAndSettle();
+      expect(api.calls, ['address old https://a.com/1']);
+      expect(opened, 'old');
+      expect(api.added, isNull);
+    });
+
+    testWidgets('shows the folder for the kind of file', (tester) async {
+      await showForm(
+        tester,
+        settings: const Settings(
+          targetPath: '/downloads',
+          mcpToken: '',
+          sortByType: true,
+        ),
+      );
+      await enter(tester, 'https://a.com/1');
+      expect(find.text('/downloads/Disc images'), findsOneWidget);
+      await tester.tap(find.text('Download'));
+      await tester.pumpAndSettle();
+      expect(api.added!.settings, isEmpty);
+    });
+  });
+
+  testWidgets('an expired link can be replaced', (tester) async {
+    final item = DownloadItem(info(Phase.failed, error: 'HTTP 403'));
+    await show(tester, DownloadView(item: item, api: api));
+    expect(find.textContaining('probably expired'), findsOneWidget);
+    await tester.tap(find.text('Change address…'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'https://b.com/new');
+    await tester.tap(find.text('Continue download'));
+    await tester.pumpAndSettle();
+    expect(api.calls, ['address a.iso https://b.com/new']);
   });
 
   testWidgets('a row fits a narrow window', (tester) async {

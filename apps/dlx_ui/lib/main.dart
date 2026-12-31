@@ -1,33 +1,40 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show kReleaseMode;
 import 'package:material_ui/material_ui.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'desktop.dart';
 import 'dev/demo_io.dart';
 import 'download_window.dart';
+import 'l10n/l10n.dart';
 import 'services/android.dart';
 import 'services/bridge_server.dart';
+import 'services/desktop_notifier.dart';
 import 'services/download_service.dart';
 import 'services/downloads_api.dart';
+import 'services/link_drop.dart';
 import 'services/mcp_service.dart';
 import 'services/single_instance.dart';
+import 'services/system_links.dart';
 import 'services/window_launcher.dart';
 import 'ui/home_screen.dart';
+import 'ui/localizations.dart';
 import 'ui/theme.dart';
 
 /// Made-up downloads instead of the network and disk, to work on the UI.
 const _demo = bool.fromEnvironment('DLX_DEMO');
 
-Future<void> main() async {
+Future<void> main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
   final ticket = isDesktop ? readWindowTicket() : null;
   if (ticket != null) return runDownloadWindow(ticket, () => exit(0));
 
   final support = await _supportDir();
   final instance = SingleInstance(support);
-  if (isDesktop && await instance.showRunning()) exit(0);
+  final link = linkIn(args);
+  if (isDesktop && await instance.showRunning(link)) exit(0);
 
   final service = await DownloadService.open(
     supportDir: support,
@@ -42,6 +49,7 @@ Future<void> main() async {
     minimum: const Size(420, 480),
   );
   final dialogs = StreamController<AddRequest>.broadcast();
+  final shown = StreamController<String>.broadcast();
   late final BridgeServer bridge;
   Future<void> openWindow(WindowRequest request) async {
     try {
@@ -54,10 +62,16 @@ Future<void> main() async {
     }
   }
 
+  void follow(String link) => switch (AppLink.parse(link)) {
+    AddLink(:final url) => openWindow(WindowRequest.add(AddRequest(url: url))),
+    OpenLink() => window.show(),
+  };
+
   bridge = BridgeServer(
     service,
     onOpenWindow: openWindow,
     onShowApp: window.show,
+    onLink: follow,
   );
   await bridge.start();
   await instance.announce(bridge);
@@ -82,14 +96,43 @@ Future<void> main() async {
     onResumeAll: service.startAll,
     onQuit: quit,
   );
+  var trayLanguage = language;
+  service.addListener(() {
+    if (trayLanguage == language) return;
+    trayLanguage = language;
+    tray.translate();
+  });
+  DesktopNotifier(
+    service,
+    isWatched: () => window.isFocused,
+    onShow: (id) {
+      window.show();
+      shown.add(id);
+    },
+  ).start();
+  final drop = LinkDrop()
+    ..onDrop = (text) {
+      final addresses = findAddresses(text);
+      if (addresses.isEmpty) return;
+      window.show();
+      dialogs.add(AddRequest(url: addresses.join('\n')));
+    }
+    ..start();
+  // Not while developing: the link would keep opening that build.
+  if (kReleaseMode) unawaited(registerLinks());
+  if (link != null) follow(link);
+
   runApp(
     DlxApp(
       service: service,
       bridge: bridge,
       mcp: mcp,
+      startAtLogin: StartAtLogin(),
+      drop: drop,
       onOpenWindow: (id) => openWindow(WindowRequest.show(id)),
       onQuit: quit,
       dialogRequests: dialogs.stream,
+      showRequests: shown.stream,
     ),
   );
 }
@@ -113,6 +156,9 @@ class DlxApp extends StatelessWidget {
     this.onOpenWindow,
     this.onQuit,
     this.dialogRequests,
+    this.showRequests,
+    this.startAtLogin,
+    this.drop,
   });
 
   final DownloadService service;
@@ -121,6 +167,9 @@ class DlxApp extends StatelessWidget {
   final void Function(String id)? onOpenWindow;
   final VoidCallback? onQuit;
   final Stream<AddRequest>? dialogRequests;
+  final Stream<String>? showRequests;
+  final StartAtLogin? startAtLogin;
+  final LinkDrop? drop;
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
@@ -131,6 +180,9 @@ class DlxApp extends StatelessWidget {
       theme: lightTheme,
       darkTheme: darkTheme,
       themeMode: themeModeOf(service.settings),
+      locale: Locale(language),
+      supportedLocales: appLocales,
+      localizationsDelegates: appLocalizations,
       home: home,
     ),
     child: HomeScreen(
@@ -140,6 +192,9 @@ class DlxApp extends StatelessWidget {
       onOpenWindow: onOpenWindow,
       onQuit: onQuit,
       dialogRequests: dialogRequests,
+      showRequests: showRequests,
+      startAtLogin: startAtLogin,
+      drop: drop,
     ),
   );
 }

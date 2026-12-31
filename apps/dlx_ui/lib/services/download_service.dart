@@ -1,12 +1,16 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:downloadx/downloadx.dart';
 import 'package:flutter/foundation.dart';
 
+import '../l10n/l10n.dart';
+import '../models/day_range.dart';
 import '../models/download_info.dart';
 import '../models/download_item.dart';
 import '../models/settings.dart';
+import 'disk_space.dart';
 import 'downloads_api.dart';
 import 'file_actions.dart';
 import 'speed_history.dart';
@@ -18,12 +22,20 @@ import 'speed_meter.dart';
 /// Notifies when the list, a phase or the settings change. Progress is reported
 /// by the individual [DownloadItem]s, and [ticker] advances the charts.
 class DownloadService extends ChangeNotifier implements DownloadsApi {
-  DownloadService._(this._manager, this._store, this._settings);
+  DownloadService._(
+    this._manager,
+    this._store,
+    this._settings,
+    this._session,
+    this._cachePath,
+    this._now,
+  );
 
   static Future<DownloadService> open({
     required String supportDir,
     required String downloadsDir,
     DownloadxIo? io,
+    DateTime Function() now = DateTime.now,
   }) async {
     final store = SettingsStore(
       '$supportDir${Platform.pathSeparator}settings.json',
@@ -32,13 +44,15 @@ class DownloadService extends ChangeNotifier implements DownloadsApi {
     final settings = await store.load();
     // Also keeps a freshly generated token.
     await store.save(settings);
+    useLanguage(settings.language);
+    final cachePath = '$supportDir${Platform.pathSeparator}cache';
     final manager = await createDownloadX(
       DownloadXConfig(
         io: io,
         targetPath: settings.targetPath,
-        cachePath: '$supportDir${Platform.pathSeparator}cache',
+        cachePath: cachePath,
         maxParallel: settings.maxParallel,
-        speedLimit: settings.speedLimit,
+        speedLimit: settings.limitAt(now()),
         targetChunkCount: settings.targetChunkCount,
         minChunkSize: settings.minChunkSize,
         chunkMode: settings.chunkMode,
@@ -50,12 +64,22 @@ class DownloadService extends ChangeNotifier implements DownloadsApi {
         headers: settings.headers,
       ),
     );
-    final service = DownloadService._(manager, store, settings);
+    final service = DownloadService._(
+      manager,
+      store,
+      settings,
+      File('$supportDir${Platform.pathSeparator}session.json'),
+      cachePath,
+      now,
+    );
     manager.list().forEach(service._track);
     for (final d in manager.list()) {
       if (d.state == DownloadState.completed) service._pinFolder(d.id);
     }
     manager.emitter.on(service._onEvent);
+    service._limit = settings.limitAt(now());
+    service._open = settings.mayRunAt(now());
+    await service._restoreSession();
     service._timer = Timer.periodic(tickInterval, (_) => service._tick());
     return service;
   }
@@ -78,6 +102,25 @@ class DownloadService extends ChangeNotifier implements DownloadsApi {
   final Set<String> _queued = {};
   final Map<String, SpeedMeter> _meters = {};
 
+  final DateTime Function() _now;
+
+  /// Queued here, not in the engine, until the scheduled hours begin.
+  final List<String> _held = [];
+
+  /// Started by the user regardless of the scheduled hours.
+  final Set<String> _urgent = {};
+
+  /// Whether the schedule lets downloads run, and the speed limit in effect.
+  bool _open = true;
+  int _limit = 0;
+
+  /// The total speed limit in effect now, 0 for none.
+  int get speedLimit => _limit;
+
+  /// Remembers what was active, to continue it after a restart.
+  final File _session;
+  final String _cachePath;
+
   /// Speed of each running download, for the overall chart.
   final SpeedHistory totalHistory = SpeedHistory(capacity: 120);
   final ValueNotifier<int> ticker = ValueNotifier(0);
@@ -88,6 +131,9 @@ class DownloadService extends ChangeNotifier implements DownloadsApi {
         ..sort((a, b) => b.info.addedAt.compareTo(a.info.addedAt));
 
   DownloadItem? item(String id) => _items[id];
+
+  /// Ids of what waits to be downloaded, the next one first.
+  List<String> get waiting => [..._manager.queued, ..._held];
 
   int get totalSpeed =>
       _items.values.fold(0, (sum, item) => sum + item.info.speed);
@@ -123,16 +169,15 @@ class DownloadService extends ChangeNotifier implements DownloadsApi {
   @override
   Future<ProbeSummary> probe(String url, Map<String, String> headers) async {
     try {
-      return ProbeSummary.of(
-        await probeUrl(
-          ProbeOptions(
-            fetch: _manager.io.fetch,
-            url: checkUrl(url),
-            headers: {..._manager.headers, ...headers},
-            timeoutMs: 15000,
-          ),
+      final found = await probeUrl(
+        ProbeOptions(
+          fetch: _manager.io.fetch,
+          url: checkUrl(url),
+          headers: {..._manager.headers, ...headers},
+          timeoutMs: 15000,
         ),
       );
+      return ProbeSummary.of(found, continues: _unfinishedLike(found)?.id);
     } on RequestError {
       rethrow;
     } catch (err) {
@@ -140,13 +185,74 @@ class DownloadService extends ChangeNotifier implements DownloadsApi {
     }
   }
 
+  /// A download that [found] could complete: signed links get a new address
+  /// every time.
+  Download? _unfinishedLike(ProbeResult found) {
+    if ((found.totalSize ?? 0) == 0) return null;
+    for (final d in _manager.list()) {
+      if (d.state != DownloadState.completed &&
+          d.url != found.url &&
+          d.downloadedBytes > 0 &&
+          d.totalBytes == found.totalSize &&
+          d.meta.finalUrl != null &&
+          filenameFromUrl(d.meta.finalUrl!) ==
+              filenameFromUrl(found.finalUrl)) {
+        return d;
+      }
+    }
+    return null;
+  }
+
   @override
-  Future<void> start(String id) async {
+  Future<void> changeAddress(
+    String id,
+    String url, {
+    Map<String, String>? headers,
+  }) async {
+    final d = _require(id);
+    final address = checkUrl(url);
+    if (d.state == DownloadState.completed) {
+      throw const RequestError('This download is already finished');
+    }
+    if (_manager.list().any((other) => other != d && other.url == address)) {
+      throw const RequestError('This address is already in your list');
+    }
+    await pause(id);
+    await d.whenIdle();
+    if (headers != null) {
+      d.clearHeaders();
+      d.setHeaders(headers);
+    }
+    d.setUrl(address);
+    await start(id);
+  }
+
+  @override
+  Future<int?> freeSpace(String folder) async {
+    // Data is collected in the cache first.
+    final free = await Future.wait([freeBytes(folder), freeBytes(_cachePath)]);
+    return free.nonNulls.fold<int?>(
+      null,
+      (least, n) => least == null || n < least ? n : least,
+    );
+  }
+
+  @override
+  Future<void> start(String id, {bool now = false}) async {
     final d = _require(id);
     if (d.state == DownloadState.completed) return;
+    final idle = !d.isRunning || d.isStopping;
     // Before start(): a free slot makes it run right away.
-    if (!d.isRunning || d.isStopping) _queued.add(id);
-    await _manager.start(id);
+    if (idle) _queued.add(id);
+    if (now) {
+      _urgent.add(id);
+      _held.remove(id);
+    }
+    if (_open || _urgent.contains(id)) {
+      await _manager.start(id);
+    } else if (idle && !_held.contains(id)) {
+      _held.add(id);
+    }
     _refresh(id);
     notifyListeners();
   }
@@ -154,10 +260,16 @@ class DownloadService extends ChangeNotifier implements DownloadsApi {
   @override
   Future<void> pause(String id) async {
     _require(id);
-    _queued.remove(id);
+    _forgetQueued(id);
     _manager.pause(id);
     _refresh(id);
     notifyListeners();
+  }
+
+  void _forgetQueued(String id) {
+    _queued.remove(id);
+    _held.remove(id);
+    _urgent.remove(id);
   }
 
   Future<void> startAll() async {
@@ -169,8 +281,23 @@ class DownloadService extends ChangeNotifier implements DownloadsApi {
 
   void pauseAll() {
     _queued.clear();
+    _held.clear();
+    _urgent.clear();
     _manager.pause();
     _items.keys.forEach(_refresh);
+    notifyListeners();
+  }
+
+  /// Moves a waiting download to [position] in [waiting], 0 being next.
+  void moveInQueue(String id, int position) {
+    if (_held.remove(id)) {
+      _held.insert(
+        (position - _manager.queued.length).clamp(0, _held.length),
+        id,
+      );
+    } else if (!_manager.moveInQueue(id, position)) {
+      throw const RequestError('This download is not waiting');
+    }
     notifyListeners();
   }
 
@@ -195,7 +322,7 @@ class DownloadService extends ChangeNotifier implements DownloadsApi {
       description: meta.description,
       metadata: meta.metadata,
     );
-    _queued.remove(id);
+    _forgetQueued(id);
     await _manager.clear(id);
     await _manager.addUrl(old.url, options);
     await start(id);
@@ -207,7 +334,7 @@ class DownloadService extends ChangeNotifier implements DownloadsApi {
     final file = deleteFile && d.state == DownloadState.completed
         ? File(d.targetFilePath)
         : null;
-    _queued.remove(id);
+    _forgetQueued(id);
     _meters.remove(id);
     // Not disposed: a widget may still hold it for this frame.
     _items.remove(id);
@@ -281,7 +408,6 @@ class DownloadService extends ChangeNotifier implements DownloadsApi {
       if (override) _eachUnfinished((d) => d.setTargetPath(null));
     }
     if (engine.containsKey('speedLimit')) {
-      _manager.setSpeedLimit(next.speedLimit);
       if (override) _eachUnfinished((d) => d.setSpeedLimit(null));
     }
     if (engine.containsKey('maxParallel')) {
@@ -315,6 +441,8 @@ class DownloadService extends ChangeNotifier implements DownloadsApi {
       _manager.clearHeaders();
       _manager.setHeaders(next.headers);
     }
+    useLanguage(next.language);
+    await _followSchedule();
     _items.keys.forEach(_refresh);
     notifyListeners();
     await _store.save(next);
@@ -333,6 +461,88 @@ class DownloadService extends ChangeNotifier implements DownloadsApi {
     addListener(check);
     check();
     await done.future.whenComplete(() => removeListener(check));
+  }
+
+  // -- Schedule and session ---------------------------------------------------
+
+  /// Applies the hours in the settings to the current time.
+  Future<void> _followSchedule() async {
+    final time = _now();
+    final limit = _settings.limitAt(time);
+    if (limit != _limit) {
+      _limit = limit;
+      _manager.setSpeedLimit(limit);
+      if (!_closing) notifyListeners();
+    }
+    final open = _settings.mayRunAt(time);
+    if (open == _open) return;
+    _open = open;
+    if (open) {
+      _urgent.clear();
+      final held = [..._held];
+      _held.clear();
+      for (final id in held) {
+        await start(id);
+      }
+      return;
+    }
+    for (final id in _active()) {
+      if (_urgent.contains(id)) continue;
+      _manager.pause(id);
+      _queued.add(id);
+      _held.add(id);
+      _refresh(id);
+    }
+    notifyListeners();
+  }
+
+  /// What is running, then what waits.
+  List<String> _active() {
+    final waits = waiting;
+    return [
+      for (final item in items.reversed)
+        if (item.info.phase.canPause && !waits.contains(item.id)) item.id,
+      ...waits,
+    ];
+  }
+
+  bool _closing = false;
+  String _savedSession = '';
+  Future<void> _savingSession = Future.value();
+
+  @override
+  void notifyListeners() {
+    super.notifyListeners();
+    _saveSession();
+  }
+
+  void _saveSession() {
+    if (_closing || _restoring) return;
+    final session = jsonEncode(_active());
+    if (session == _savedSession) return;
+    _savedSession = session;
+    _savingSession = _savingSession
+        .then((_) => _session.writeAsString(session))
+        // Costs the user a click after the next start, nothing more.
+        .then((_) {}, onError: (_) {});
+  }
+
+  bool _restoring = false;
+
+  Future<void> _restoreSession() async {
+    if (!_settings.resumeOnStart) return;
+    _restoring = true;
+    try {
+      final ids = jsonDecode(await _session.readAsString()) as List;
+      for (final id in ids) {
+        if (_items[id]?.info.phase.canStart ?? false) await start(id as String);
+      }
+    } catch (_) {
+      // First start, or an unreadable file.
+    } finally {
+      _restoring = false;
+    }
+    _saveSession();
   }
 
   // -- Internals --------------------------------------------------------------
@@ -359,6 +569,7 @@ class DownloadService extends ChangeNotifier implements DownloadsApi {
   DownloadInfo _describe(Download d) => DownloadInfo.of(
     d,
     queued: _queued.contains(d.id),
+    startsAt: _held.contains(d.id) ? formatClock(_settings.scheduleFrom) : null,
     speeds: _meters[d.id],
     streams: d.state == DownloadState.completed ? _streamsOf(d.id) : const {},
   );
@@ -391,6 +602,23 @@ class DownloadService extends ChangeNotifier implements DownloadsApi {
     if (d != null) _items[id]?.update(_describe(d));
   }
 
+  /// Once the server has named the file, its kind decides the folder.
+  void _sortIntoFolder(String id) {
+    final d = _manager.getDownload(id);
+    if (d == null || d.meta.targetPath != null) return;
+    final folder = _settings.folderFor(d.filename);
+    if (folder == d.targetPath) return;
+    if (_manager.io is NativeIo) {
+      try {
+        // The engine has already made sure that its own folder exists.
+        Directory(folder).createSync(recursive: true);
+      } on FileSystemException {
+        return; // the main folder will do
+      }
+    }
+    d.setTargetPath(folder);
+  }
+
   void _onEvent(DownloadEvent e) {
     final id = e.downloadId;
     if (!_items.containsKey(id)) return;
@@ -398,6 +626,7 @@ class DownloadService extends ChangeNotifier implements DownloadsApi {
       case StateChangeEvent() || CompletedEvent() || ErrorEvent():
         final state = _manager.getDownload(id)?.state;
         if (state == DownloadState.probing) _queued.remove(id);
+        if (state == DownloadState.downloading) _sortIntoFolder(id);
         if (state == DownloadState.completed) {
           _pinFolder(id);
           _adoptStreams(id);
@@ -411,6 +640,7 @@ class DownloadService extends ChangeNotifier implements DownloadsApi {
   }
 
   void _tick() {
+    unawaited(_followSchedule());
     final frame = <String, double>{};
     for (final item in _items.values) {
       if (!item.info.phase.isRunning) continue;
@@ -430,6 +660,9 @@ class DownloadService extends ChangeNotifier implements DownloadsApi {
   /// Pauses everything and waits until progress is on disk.
   Future<void> shutdown() async {
     _timer?.cancel();
+    // What is active now continues after the next start.
+    _closing = true;
+    await _savingSession;
     final running = _manager.list().where((d) => d.isRunning).toList();
     _manager.pause();
     await Future.wait([for (final d in running) d.whenIdle()])

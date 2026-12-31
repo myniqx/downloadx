@@ -1,10 +1,13 @@
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../l10n/l10n.dart';
 import '../../models/download_info.dart';
 import '../../models/download_item.dart';
+import '../../models/file_kind.dart';
 import '../../services/downloads_api.dart';
 import '../../services/file_actions.dart';
+import '../../util/errors.dart';
 import '../../util/format.dart';
 import '../theme.dart';
 import 'basics.dart';
@@ -87,17 +90,17 @@ class DownloadView extends StatelessWidget {
               unselectedLabelStyle: TextSizes.body.copyWith(
                 fontFamily: 'Inter',
               ),
-              tabs: const [
-                Tab(height: 36, text: 'Progress'),
-                Tab(height: 36, text: 'Options'),
-                Tab(height: 36, text: 'Log'),
+              tabs: [
+                Tab(height: 36, text: tr('Progress')),
+                Tab(height: 36, text: tr('Options')),
+                Tab(height: 36, text: tr('Log')),
               ],
             ),
             Expanded(
               child: TabBarView(
                 children: [
                   info.streams.isEmpty
-                      ? _ProgressTab(item: item)
+                      ? _ProgressTab(item: item, api: api)
                       : _StreamsTab(
                           info: info,
                           api: api,
@@ -128,27 +131,10 @@ class FileIcon extends StatelessWidget {
   const FileIcon({super.key, required this.info});
   final DownloadInfo info;
 
-  static final _types = {
-    Icons.movie_outlined: 'mp4 mkv avi mov webm flv wmv m4v ts m3u8',
-    Icons.music_note_outlined: 'mp3 flac aac wav ogg opus m4a',
-    Icons.image_outlined: 'jpg jpeg png gif webp svg avif bmp',
-    Icons.folder_zip_outlined: 'zip gz tar rar 7z bz2 xz zst',
-    Icons.album_outlined: 'iso dmg img',
-    Icons.apps_outlined: 'exe msi deb rpm apk pkg appimage',
-    Icons.description_outlined: 'pdf epub mobi djvu doc docx txt md',
-  };
-
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
-    final type = info.filename.split('.').last.toLowerCase();
-    final icon = info.isHls
-        ? Icons.movie_outlined
-        : _types.entries
-                  .where((e) => e.value.split(' ').contains(type))
-                  .firstOrNull
-                  ?.key ??
-              Icons.insert_drive_file_outlined;
+    final kind = info.isHls ? FileKind.video : FileKind.of(info.filename);
     return Container(
       width: 36,
       height: 36,
@@ -156,27 +142,33 @@ class FileIcon extends StatelessWidget {
         color: colors.raised,
         borderRadius: BorderRadius.circular(8),
       ),
-      child: Icon(icon, size: 19, color: colors.muted),
+      child: Icon(kind.icon, size: 19, color: colors.muted),
     );
   }
 }
 
 /// "12.4 MB of 60.0 MB", or segments for a stream.
 String amountText(DownloadInfo info) {
-  if (info.streams.isNotEmpty) return '${info.streams.length} qualities';
+  if (info.streams.isNotEmpty) {
+    return tr('{n} qualities', {'n': info.streams.length});
+  }
   final done = formatBytes(info.downloadedBytes);
   if (info.isHls) {
     // Unknown before the playlist is read and after a restart of the app.
     final segments = info.segmentsTotal;
     return segments == null || info.phase == Phase.completed
         ? done
-        : '${info.segmentsDone ?? 0} of $segments segments · $done';
+        : tr('{done} of {total} segments · {size}', {
+            'done': info.segmentsDone ?? 0,
+            'total': segments,
+            'size': done,
+          });
   }
   final total = info.totalBytes;
   if (total == null) return done;
   return info.phase == Phase.completed
       ? formatBytes(total)
-      : '$done of ${formatBytes(total)}';
+      : tr('{done} of {total}', {'done': done, 'total': formatBytes(total)});
 }
 
 /// The qualities a master playlist offers.
@@ -194,11 +186,13 @@ class _StreamsTab extends StatelessWidget {
   Widget build(BuildContext context) => ListView(
     padding: const EdgeInsets.all(Gap.l),
     children: [
-      Text('Choose a quality', style: TextSizes.heading),
+      Text(tr('Choose a quality'), style: TextSizes.heading),
       const SizedBox(height: Gap.xs),
       Text(
-        'This address offers the same video in several versions. '
-        'Each one is a download of its own.',
+        tr(
+          'This address offers the same video in several versions. '
+          'Each one is a download of its own.',
+        ),
         style: TextSizes.small.copyWith(color: context.colors.muted),
       ),
       const SizedBox(height: Gap.m),
@@ -221,20 +215,21 @@ class _StreamsTab extends StatelessWidget {
                   await api.start(id);
                   onOpenStream?.call(id);
                 }),
-                child: const Text('Download'),
+                child: Text(tr('Download')),
               ),
             ],
           ),
         ),
       const SizedBox(height: Gap.l),
-      _Fact('Address', info.url, copy: true),
+      _Fact(tr('Address'), info.url, copy: true),
     ],
   );
 }
 
 class _ProgressTab extends StatelessWidget {
-  const _ProgressTab({required this.item});
+  const _ProgressTab({required this.item, required this.api});
   final DownloadItem item;
+  final DownloadsApi api;
 
   @override
   Widget build(BuildContext context) {
@@ -276,24 +271,38 @@ class _ProgressTab extends StatelessWidget {
         ),
         if (info.error != null && info.phase == Phase.failed) ...[
           const SizedBox(height: Gap.m),
+          _Failure(info: info, api: api),
+        ],
+        if (info.startsAt != null) ...[
+          const SizedBox(height: Gap.m),
           _Notice(
-            icon: Icons.error_outline,
-            color: colors.bad,
-            text: info.error!,
+            icon: Icons.schedule,
+            color: colors.muted,
+            text: tr('Waits for the scheduled hours, from {time}.', {
+              'time': info.startsAt,
+            }),
+          ),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton(
+              onPressed: () =>
+                  guard(context, () => api.start(info.id, now: true)),
+              child: Text(tr('Start now')),
+            ),
           ),
         ],
         const SizedBox(height: Gap.l),
         Row(
           children: [
             _Stat(
-              'Speed',
+              tr('Speed'),
               info.phase == Phase.downloading ? formatSpeed(info.speed) : '—',
             ),
             _Stat(
-              'Time left',
+              tr('Time left'),
               info.etaMs == null ? '—' : formatDuration(info.etaMs!),
             ),
-            _Stat('Elapsed', formatDuration(info.elapsedMs)),
+            _Stat(tr('Elapsed'), formatDuration(info.elapsedMs)),
           ],
         ),
         if (info.phase != Phase.completed) ...[
@@ -303,20 +312,26 @@ class _ProgressTab extends StatelessWidget {
             limit: info.config['speedLimit'] as int? ?? 0,
           ),
           const SizedBox(height: Gap.l),
-          Text('Connections (${info.activeChunks})', style: TextSizes.heading),
+          Text(
+            tr('Connections ({n})', {'n': info.activeChunks}),
+            style: TextSizes.heading,
+          ),
           const SizedBox(height: Gap.s),
           ConnectionList(info: info),
         ],
         const SizedBox(height: Gap.l),
-        _Fact('Address', info.url, copy: true),
-        _Fact('Folder', '${info.config['targetPath']}', copy: true),
-        if (info.contentType != null) _Fact('Type', info.contentType!),
+        _Fact(tr('Address'), info.url, copy: true),
+        _Fact(tr('Folder'), '${info.config['targetPath']}', copy: true),
+        if (info.contentType != null) _Fact(tr('Type'), info.contentType!),
         if (info.acceptsRanges != null)
-          _Fact('Can be resumed', info.acceptsRanges! ? 'Yes' : 'No'),
-        _Fact('Added', _time(info.addedAt)),
+          _Fact(
+            tr('Can be resumed'),
+            info.acceptsRanges! ? tr('Yes') : tr('No'),
+          ),
+        _Fact(tr('Added'), _time(info.addedAt)),
         if (info.completedAt != null)
-          _Fact('Finished', _time(info.completedAt!)),
-        if (info.description != null) _Fact('Note', info.description!),
+          _Fact(tr('Finished'), _time(info.completedAt!)),
+        if (info.description != null) _Fact(tr('Note'), info.description!),
         for (final e in info.metadata.entries) _Fact(e.key, e.value),
       ],
     );
@@ -327,6 +342,131 @@ class _ProgressTab extends StatelessWidget {
     String two(int n) => '$n'.padLeft(2, '0');
     return '${t.year}-${two(t.month)}-${two(t.day)} ${two(t.hour)}:${two(t.minute)}';
   }
+}
+
+/// Why a download failed and the ways out of it.
+class _Failure extends StatelessWidget {
+  const _Failure({required this.info, required this.api});
+  final DownloadInfo info;
+  final DownloadsApi api;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final error = info.error!;
+    final explained = explainError(error);
+    final page = info.metadata['page'] ?? '';
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _Notice(
+          icon: Icons.error_outline,
+          color: colors.bad,
+          text: explained?.text ?? tr(error),
+        ),
+        if (explained != null)
+          Padding(
+            padding: const EdgeInsets.only(left: 26, top: Gap.xs),
+            child: SelectableText(
+              error,
+              style: TextSizes.small.copyWith(color: colors.muted),
+            ),
+          ),
+        if (explained?.newAddress ?? false)
+          Padding(
+            padding: const EdgeInsets.only(left: 26, top: Gap.s),
+            child: Wrap(
+              spacing: Gap.s,
+              runSpacing: Gap.s,
+              children: [
+                if (page.startsWith('http'))
+                  OutlinedButton(
+                    onPressed: () => guard(context, () => openLink(page)),
+                    child: Text(tr('Open page')),
+                  ),
+                OutlinedButton(
+                  onPressed: () => changeAddress(context, info, api),
+                  child: Text(tr('Change address…')),
+                ),
+              ],
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+/// Asks for another address of the same file and continues from there.
+Future<void> changeAddress(
+  BuildContext context,
+  DownloadInfo info,
+  DownloadsApi api,
+) async {
+  final url = await showDialog<String>(
+    context: context,
+    builder: (_) => _AddressDialog(info: info),
+  );
+  if (url == null || !context.mounted) return;
+  await guard(context, () => api.changeAddress(info.id, url));
+}
+
+class _AddressDialog extends StatefulWidget {
+  const _AddressDialog({required this.info});
+  final DownloadInfo info;
+
+  @override
+  State<_AddressDialog> createState() => _AddressDialogState();
+}
+
+class _AddressDialogState extends State<_AddressDialog> {
+  late final _url = TextEditingController(text: widget.info.url)
+    ..selection = TextSelection(
+      baseOffset: 0,
+      extentOffset: widget.info.url.length,
+    );
+
+  @override
+  void dispose() {
+    _url.dispose();
+    super.dispose();
+  }
+
+  void _submit() => Navigator.pop(context, _url.text.trim());
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: Text(tr('Change address')),
+    content: SizedBox(
+      width: 420,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            tr(
+              'Enter a new link to the same file. What is already downloaded '
+              'is kept if the server has the same file there.',
+            ),
+          ),
+          const SizedBox(height: Gap.m),
+          TextField(
+            controller: _url,
+            autofocus: true,
+            style: TextSizes.body,
+            keyboardType: TextInputType.url,
+            onSubmitted: (_) => _submit(),
+          ),
+        ],
+      ),
+    ),
+    actions: [
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: Text(tr('Cancel')),
+      ),
+      FilledButton(onPressed: _submit, child: Text(tr('Continue download'))),
+    ],
+  );
 }
 
 class _Notice extends StatelessWidget {
@@ -411,12 +551,12 @@ class _Fact extends StatelessWidget {
           ),
           if (copy)
             Tooltip(
-              message: 'Copy',
+              message: tr('Copy'),
               child: InkWell(
                 borderRadius: BorderRadius.circular(4),
                 onTap: () {
                   Clipboard.setData(ClipboardData(text: value));
-                  notify(context, '$label copied');
+                  notify(context, tr('{what} copied', {'what': label}));
                 },
                 child: Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 4),
@@ -446,19 +586,22 @@ class _OptionsTab extends StatelessWidget {
       children: [
         Text(
           done
-              ? 'This download is finished. Changes apply if you download it again.'
-              : 'Changes take effect right away, also while downloading.',
+              ? tr(
+                  'This download is finished. Changes apply if you download '
+                  'it again.',
+                )
+              : tr('Changes take effect right away, also while downloading.'),
           style: TextSizes.small.copyWith(color: colors.muted),
         ),
         if (!done) ...[
           const SizedBox(height: Gap.m),
-          Text('File name', style: TextSizes.body),
+          Text(tr('File name'), style: TextSizes.body),
           const SizedBox(height: Gap.s),
           CommitField(
-            label: 'File name',
+            label: tr('File name'),
             value: info.filename,
             parse: (s) => s.trim().isEmpty ? null : s.trim(),
-            expected: 'Enter a name',
+            expected: tr('Enter a name'),
             onCommit: (v) => set('filename', v),
           ),
         ],
@@ -477,10 +620,10 @@ class _OptionsTab extends StatelessWidget {
               onChanged: (v) => set(spec.key, v),
             ),
         const SizedBox(height: Gap.s),
-        Text('Note', style: TextSizes.body),
+        Text(tr('Note'), style: TextSizes.body),
         const SizedBox(height: Gap.s),
         CommitField(
-          label: 'Note',
+          label: tr('Note'),
           value: info.description ?? '',
           maxLines: 3,
           parse: (s) => s,
@@ -488,7 +631,7 @@ class _OptionsTab extends StatelessWidget {
               set('description', '$v'.trim().isEmpty ? null : '$v'.trim()),
         ),
         const SizedBox(height: Gap.l),
-        Text('Your own data', style: TextSizes.body),
+        Text(tr('Your own data'), style: TextSizes.body),
         const SizedBox(height: Gap.s),
         MapField(values: info.metadata, onChanged: (v) => set('metadata', v)),
       ],
@@ -542,9 +685,9 @@ class _LogTabState extends State<_LogTab> {
       children: [
         Expanded(
           child: _lines.isEmpty
-              ? const EmptyState(
+              ? EmptyState(
                   icon: Icons.notes_outlined,
-                  title: 'Nothing logged yet',
+                  title: tr('Nothing logged yet'),
                 )
               : SelectionArea(
                   child: ListView.builder(
@@ -587,7 +730,7 @@ class _LogTabState extends State<_LogTab> {
             padding: const EdgeInsets.all(Gap.s),
             child: TextButton.icon(
               icon: const Icon(Icons.copy, size: 16),
-              label: const Text('Copy report'),
+              label: Text(tr('Copy report')),
               onPressed: () => guard(context, () async {
                 final report = await widget.api.report(widget.item.id);
                 await Clipboard.setData(
@@ -596,7 +739,7 @@ class _LogTabState extends State<_LogTab> {
                         '$report\n\n${[for (final l in _lines) '${_clock(l.timestamp)} ${l.level.name}: ${l.message}'].join('\n')}',
                   ),
                 );
-                if (context.mounted) notify(context, 'Report copied');
+                if (context.mounted) notify(context, tr('Report copied'));
               }),
             ),
           ),
@@ -637,26 +780,28 @@ class DownloadActions extends StatelessWidget {
                     ? FilledButton.icon(
                         onPressed: () => guard(context, () => api.openFile(id)),
                         icon: const Icon(Icons.open_in_new, size: 17),
-                        label: const Text('Open'),
+                        label: Text(tr('Open')),
                       )
                     : FilledButton.icon(
                         onPressed: () => guard(context, () => api.restart(id)),
                         icon: const Icon(Icons.refresh, size: 17),
-                        label: Text(playlist ? 'Look again' : 'Download again'),
+                        label: Text(
+                          playlist ? tr('Look again') : tr('Download again'),
+                        ),
                       ))
               : phase.canPause
               ? FilledButton.icon(
                   onPressed: () => guard(context, () => api.pause(id)),
                   icon: const Icon(Icons.pause, size: 17),
-                  label: const Text('Pause'),
+                  label: Text(tr('Pause')),
                 )
               : FilledButton.icon(
                   onPressed: () => guard(context, () => api.start(id)),
                   icon: const Icon(Icons.play_arrow, size: 17),
                   label: Text(switch (phase) {
-                    Phase.failed => 'Try again',
-                    Phase.idle => 'Start',
-                    _ => 'Resume',
+                    Phase.failed => tr('Try again'),
+                    Phase.idle => tr('Start'),
+                    _ => tr('Resume'),
                   }),
                 ),
         ),
@@ -666,7 +811,7 @@ class DownloadActions extends StatelessWidget {
             child: OutlinedButton.icon(
               onPressed: () => guard(context, () => api.showInFolder(id)),
               icon: const Icon(Icons.folder_open, size: 17),
-              label: const Text('Show in folder'),
+              label: Text(tr('Show in folder')),
             ),
           ),
         ],
@@ -684,6 +829,7 @@ class DownloadMenu extends StatelessWidget {
     required this.api,
     this.onRemoved,
     this.onOpenWindow,
+    this.onStartNext,
   });
 
   final DownloadInfo info;
@@ -691,85 +837,174 @@ class DownloadMenu extends StatelessWidget {
   final VoidCallback? onRemoved;
   final VoidCallback? onOpenWindow;
 
+  /// Moves a waiting download to the front of the queue.
+  final VoidCallback? onStartNext;
+
   @override
-  Widget build(BuildContext context) {
-    final done = info.phase == Phase.completed;
-    PopupMenuItem<VoidCallback> entry(
-      IconData icon,
-      String label,
-      VoidCallback run,
-    ) => PopupMenuItem(
-      value: run,
-      height: 38,
-      child: Row(
-        children: [
-          Icon(icon, size: 17, color: context.colors.muted),
-          const SizedBox(width: Gap.m),
-          Text(label),
-        ],
-      ),
-    );
-    return PopupMenuButton<VoidCallback>(
-      tooltip: 'More',
-      icon: const Icon(Icons.more_vert),
-      onSelected: (run) => run(),
-      itemBuilder: (_) => [
-        if (onOpenWindow != null)
-          entry(
-            Icons.picture_in_picture_alt_outlined,
-            'Open in its own window',
-            onOpenWindow!,
-          ),
-        entry(Icons.link, 'Copy address', () {
-          Clipboard.setData(ClipboardData(text: info.url));
-          notify(context, 'Address copied');
-        }),
+  Widget build(BuildContext context) => PopupMenuButton<VoidCallback>(
+    tooltip: tr('More'),
+    icon: const Icon(Icons.more_vert),
+    onSelected: (run) => run(),
+    itemBuilder: (_) => downloadMenuEntries(
+      context,
+      info,
+      api,
+      onRemoved: onRemoved,
+      onOpenWindow: onOpenWindow,
+      onStartNext: onStartNext,
+    ),
+  );
+}
+
+/// What can be done to [info]. With [quick], also what has a button next to
+/// the menu in other places.
+List<PopupMenuEntry<VoidCallback>> downloadMenuEntries(
+  BuildContext context,
+  DownloadInfo info,
+  DownloadsApi api, {
+  bool quick = false,
+  VoidCallback? onRemoved,
+  VoidCallback? onOpenWindow,
+  VoidCallback? onStartNext,
+}) {
+  final phase = info.phase;
+  final done = phase == Phase.completed;
+  final hasFile = done && info.streams.isEmpty;
+  PopupMenuItem<VoidCallback> entry(
+    IconData icon,
+    String label,
+    VoidCallback run,
+  ) => menuEntry(context, icon, label, run);
+  VoidCallback call(Future<void> Function() run) =>
+      () => guard(context, run);
+
+  return [
+    if (quick) ...[
+      if (hasFile && canOpenFiles) ...[
+        entry(Icons.open_in_new, tr('Open'), call(() => api.openFile(info.id))),
         entry(
-          Icons.refresh,
-          done ? 'Download again' : 'Start over',
-          () => _restart(context),
+          Icons.folder_open,
+          tr('Show in folder'),
+          call(() => api.showInFolder(info.id)),
         ),
-        entry(Icons.close, 'Remove from list', () => _remove(context)),
-        if (done && info.streams.isEmpty)
-          entry(
-            Icons.delete_outline,
-            'Delete file',
-            () => _remove(context, deleteFile: true),
-          ),
       ],
+      if (phase.canPause)
+        entry(Icons.pause, tr('Pause'), call(() => api.pause(info.id))),
+      if (phase.canStart)
+        entry(
+          Icons.play_arrow,
+          phase == Phase.failed ? tr('Try again') : tr('Resume'),
+          call(() => api.start(info.id)),
+        ),
+    ],
+    if (onStartNext != null)
+      entry(Icons.vertical_align_top, tr('Start next'), onStartNext),
+    if (info.startsAt != null)
+      entry(
+        Icons.play_arrow,
+        tr('Start now'),
+        call(() => api.start(info.id, now: true)),
+      ),
+    if (onOpenWindow != null)
+      entry(
+        Icons.picture_in_picture_alt_outlined,
+        tr('Open in its own window'),
+        onOpenWindow,
+      ),
+    entry(Icons.link, tr('Copy address'), () {
+      Clipboard.setData(ClipboardData(text: info.url));
+      notify(context, tr('Address copied'));
+    }),
+    if (!done)
+      entry(
+        Icons.edit_outlined,
+        tr('Change address…'),
+        () => changeAddress(context, info, api),
+      ),
+    entry(
+      Icons.refresh,
+      done ? tr('Download again') : tr('Start over'),
+      () => _restart(context, info, api),
+    ),
+    entry(Icons.close, tr('Remove from list'), () async {
+      if (await confirmRemoval(context, api, [info])) onRemoved?.call();
+    }),
+    if (hasFile)
+      entry(Icons.delete_outline, tr('Delete file'), () async {
+        if (await confirmRemoval(context, api, [info], deleteFiles: true)) {
+          onRemoved?.call();
+        }
+      }),
+  ];
+}
+
+Future<void> _restart(
+  BuildContext context,
+  DownloadInfo info,
+  DownloadsApi api,
+) async {
+  if (info.phase != Phase.completed &&
+      info.downloadedBytes > 0 &&
+      !await confirm(
+        context,
+        title: tr('Start over?'),
+        message: tr('The {size} downloaded so far will be discarded.', {
+          'size': formatBytes(info.downloadedBytes),
+        }),
+        action: tr('Start over'),
+      )) {
+    return;
+  }
+  if (context.mounted) await guard(context, () => api.restart(info.id));
+}
+
+/// Takes [infos] off the list, after asking when data would be lost. False
+/// when the user changed their mind.
+Future<bool> confirmRemoval(
+  BuildContext context,
+  DownloadsApi api,
+  List<DownloadInfo> infos, {
+  bool deleteFiles = false,
+}) async {
+  if (infos.isEmpty) return false;
+  final files = deleteFiles
+      ? infos.where((i) => i.phase == Phase.completed && i.streams.isEmpty)
+      : const <DownloadInfo>[];
+  final partial = infos
+      .where((i) => i.phase != Phase.completed)
+      .fold(0, (sum, i) => sum + i.downloadedBytes);
+  if (files.isNotEmpty || partial > 0) {
+    final many = infos.length > 1;
+    final yes = await confirm(
+      context,
+      title: files.isNotEmpty
+          ? (many
+                ? tr('Delete {n} files?', {'n': files.length})
+                : tr('Delete the file?'))
+          : (many
+                ? tr('Remove {n} downloads?', {'n': infos.length})
+                : tr('Remove this download?')),
+      message: [
+        if (files.length > 1)
+          tr('The files will be deleted from your disk.')
+        else if (files.isNotEmpty)
+          tr('{name} will be deleted from your disk.', {
+            'name': files.first.filename,
+          }),
+        if (partial > 0)
+          tr('The {size} downloaded so far will be deleted.', {
+            'size': formatBytes(partial),
+          }),
+      ].join(' '),
+      action: files.isNotEmpty ? tr('Delete') : tr('Remove'),
     );
+    if (!yes) return false;
   }
-
-  Future<void> _restart(BuildContext context) async {
-    if (info.phase != Phase.completed &&
-        info.downloadedBytes > 0 &&
-        !await confirm(
-          context,
-          title: 'Start over?',
-          message:
-              'The ${formatBytes(info.downloadedBytes)} downloaded so far will be discarded.',
-          action: 'Start over',
-        )) {
-      return;
+  if (!context.mounted) return false;
+  await guard(context, () async {
+    for (final info in infos) {
+      await api.remove(info.id, deleteFile: files.contains(info));
     }
-    if (context.mounted) await guard(context, () => api.restart(info.id));
-  }
-
-  Future<void> _remove(BuildContext context, {bool deleteFile = false}) async {
-    final losesData = info.phase != Phase.completed && info.downloadedBytes > 0;
-    if ((deleteFile || losesData) &&
-        !await confirm(
-          context,
-          title: deleteFile ? 'Delete the file?' : 'Remove this download?',
-          message: deleteFile
-              ? '${info.filename} will be deleted from your disk.'
-              : 'The ${formatBytes(info.downloadedBytes)} downloaded so far will be deleted.',
-          action: deleteFile ? 'Delete' : 'Remove',
-        )) {
-      return;
-    }
-    if (!context.mounted) return;
-    await guard(context, () => api.remove(info.id, deleteFile: deleteFile));
-    onRemoved?.call();
-  }
+  });
+  return true;
 }

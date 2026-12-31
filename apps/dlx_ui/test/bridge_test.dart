@@ -17,15 +17,18 @@ void main() {
   late List<WindowRequest> windows;
   late int shown;
 
+  late List<String> links;
   setUp(() async {
     files = await FileServer.start();
     service = (await openService()).service;
     windows = [];
     shown = 0;
+    links = [];
     bridge = BridgeServer(
       service,
       onOpenWindow: windows.add,
       onShowApp: () => shown++,
+      onLink: links.add,
     );
     await bridge.start(port: 0);
     addTearDown(bridge.stop);
@@ -62,15 +65,16 @@ void main() {
           reason: '$path $headers',
         );
       }
-      expect(bridge.browserCount + bridge.windowCount, 0);
+      expect(bridge.browsers.value + bridge.windowCount, 0);
     });
 
     test('a second start brings the window up', () async {
       final client = HttpClient();
       addTearDown(client.close);
-      Future<int> show(String token) async {
+      Future<int> show(String token, [String link = '']) async {
         final request = await client.post('127.0.0.1', bridge.port, '/show');
         request.headers.set('authorization', 'Bearer $token');
+        request.write(link);
         return (await request.close()).statusCode;
       }
 
@@ -78,6 +82,8 @@ void main() {
       expect(shown, 0);
       expect(await show(bridge.token), 200);
       expect(shown, 1);
+      expect(await show(bridge.token, 'dlx://open'), 200);
+      expect(links, ['dlx://open']);
     });
   });
 
@@ -100,6 +106,30 @@ void main() {
     void send(Map<String, Object?> message) => socket.add(jsonEncode(message));
     Map<String, dynamic>? last(String type) =>
         messages.where((m) => m['type'] == type).lastOrNull;
+
+    test('knows the settings and reports what can be opened', () async {
+      Map<String, dynamic>? options() =>
+          last('options')?['options'] as Map<String, dynamic>?;
+      await service.updateSettings({'takeOverMinSize': 5000, 'language': 'tr'});
+      await until(() => options()?['language'] == 'tr', 'options');
+      expect(options()!['takeOverMinSize'], 5000);
+
+      final (:id, existed: _) = await service.add(
+        AddRequest(url: files.url(100, 'a.bin')),
+      );
+      Map<String, dynamic>? row() =>
+          (last('progress')?['downloads'] as List?)?.firstOrNull
+              as Map<String, dynamic>?;
+      await until(() => row()?['canOpen'] == true, 'the file');
+      expect(row()!['totalBytes'], 100);
+
+      File(service.pathOf(id)!).deleteSync();
+      send({'action': 'open', 'id': id});
+      await until(() => last('error') != null, 'the error');
+      expect(last('error')!['id'], id);
+      expect(last('error')!['message'], 'Dosya artık yerinde değil');
+      await service.updateSettings({'language': 'en'});
+    });
 
     test('adds downloads in order and hears about their progress', () async {
       for (final name in ['a', 'b', 'c']) {
@@ -214,6 +244,8 @@ void main() {
         'fileExtensions': ['zip'],
         'browseMonitor': false,
         'takeOver': true,
+        'takeOverMinSize': 1024 * 1024,
+        'language': null,
       });
     });
   });

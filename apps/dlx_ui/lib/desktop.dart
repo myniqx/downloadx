@@ -4,6 +4,8 @@ import 'package:flutter/widgets.dart' show Offset, Size;
 import 'package:tray_manager/tray_manager.dart';
 import 'package:window_manager/window_manager.dart';
 
+import 'l10n/l10n.dart';
+
 final bool isDesktop = Platform.isLinux || Platform.isWindows;
 
 /// This process's window. Only used on desktop systems.
@@ -42,6 +44,10 @@ class DesktopWindow {
 
   void hide() => _window?.hide();
 
+  /// Whether the user is working in this window.
+  bool get isFocused =>
+      (_window?.isVisible ?? false) && (_window?.isFocused ?? false);
+
   /// [onClose] runs instead of closing the window.
   void interceptClose(void Function() onClose) {
     _window?.addListener((event) {
@@ -57,6 +63,7 @@ class AppTray {
   TrayIcon? _icon;
   // Native objects live as long as their Dart side.
   final List<Object> _keep = [];
+  final List<(MenuItem, String)> _entries = [];
 
   void create({
     required void Function() onShow,
@@ -70,8 +77,12 @@ class AppTray {
     final menu = Menu.create();
     if (icon == null || menu == null) return;
     void entry(String label, void Function() run) {
-      final item = MenuItem.createWithLabelAndType(label, MenuItemType.normal);
+      final item = MenuItem.createWithLabelAndType(
+        tr(label),
+        MenuItemType.normal,
+      );
       if (item == null) return;
+      _entries.add((item, label));
       item.addListener((event) {
         if (event is MenuItemClickedEvent) run();
       });
@@ -97,6 +108,13 @@ class AppTray {
         if (event is TrayIconClickedEvent) onShow();
       })
       ..setVisible(true);
+  }
+
+  /// Shows the menu in the current language.
+  void translate() {
+    for (final (item, label) in _entries) {
+      item.label = tr(label);
+    }
   }
 
   void remove() => _icon?.setVisible(false);

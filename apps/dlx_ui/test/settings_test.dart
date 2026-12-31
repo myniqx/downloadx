@@ -27,7 +27,7 @@ void main() {
 
   test('defaults keep the folder and the token', () {
     final s = fallback.merge({'maxParallel': 9, 'mcpEnabled': true}).defaults();
-    expect(s.toJson(), fallback.toJson());
+    expect(s.toJson(), fallback.merge({'welcomed': true}).toJson());
   });
 
   test(

@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../l10n/l10n.dart';
 import '../../models/settings.dart';
 import '../../services/download_service.dart';
 import '../../services/downloads_api.dart';
@@ -19,6 +20,7 @@ class AddDownloadForm extends StatefulWidget {
     required this.api,
     required this.settings,
     required this.onAdded,
+    required this.onAddedMany,
     required this.onCancel,
     this.prefill,
   });
@@ -29,6 +31,9 @@ class AddDownloadForm extends StatefulWidget {
   final Settings settings;
   final AddRequest? prefill;
   final void Function(String id, {required bool existed}) onAdded;
+
+  /// A list of addresses was added; the number leaves out known ones.
+  final ValueChanged<int> onAddedMany;
   final VoidCallback onCancel;
 
   @override
@@ -49,13 +54,31 @@ class _AddDownloadFormState extends State<AddDownloadForm> {
   bool _probing = false;
   int _probeRun = 0;
 
+  /// Free space in the folder, once the size of the file is known.
+  int? _free;
+
   bool _showMore = false;
   bool _busy = false;
   String? _error;
 
+  /// The addresses when there are several, otherwise empty.
+  List<String> get _many {
+    final found = findAddresses(_url.text);
+    return found.length > 1 ? found : const [];
+  }
+
+  String get _folder =>
+      _own['targetPath'] as String? ??
+      widget.settings.folderFor(
+        _name.text.trim().isNotEmpty
+            ? _name.text.trim()
+            : _found?.filename ?? '',
+      );
+
   @override
   void initState() {
     super.initState();
+    _name.addListener(() => setState(() {}));
     _url.addListener(_urlChanged);
     if (widget.prefill != null) {
       _probe();
@@ -104,6 +127,7 @@ class _AddDownloadFormState extends State<AddDownloadForm> {
     } on RequestError {
       return;
     }
+    if (_many.isNotEmpty) return;
     setState(() => _probing = true);
     ProbeSummary? found;
     String? error;
@@ -113,7 +137,7 @@ class _AddDownloadFormState extends State<AddDownloadForm> {
         (_own['headers'] as Map? ?? const {}).cast(),
       );
     } catch (err) {
-      error = describeError(err);
+      error = tr(describeError(err));
     }
     if (!mounted || run != _probeRun) return;
     setState(() {
@@ -121,6 +145,19 @@ class _AddDownloadFormState extends State<AddDownloadForm> {
       _found = found;
       _probeError = error;
     });
+    await _checkSpace();
+  }
+
+  Future<void> _checkSpace() async {
+    if (_found?.totalBytes == null) return;
+    final folder = _folder;
+    int? free;
+    try {
+      free = await widget.api.freeSpace(folder);
+    } catch (_) {
+      // Only good for a warning.
+    }
+    if (mounted && folder == _folder) setState(() => _free = free);
   }
 
   Future<void> _submit({required bool start}) async {
@@ -129,6 +166,8 @@ class _AddDownloadFormState extends State<AddDownloadForm> {
       _error = null;
     });
     try {
+      final many = _many;
+      if (many.isNotEmpty) return await _addMany(many, start: start);
       final name = _name.text.trim();
       final added = await widget.api.add(
         AddRequest(
@@ -139,7 +178,37 @@ class _AddDownloadFormState extends State<AddDownloadForm> {
       );
       widget.onAdded(added.id, existed: added.existed);
     } catch (err) {
-      if (mounted) setState(() => _error = describeError(err));
+      if (mounted) setState(() => _error = tr(describeError(err)));
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _addMany(List<String> urls, {required bool start}) async {
+    // In a window, the first of them already replaces this form.
+    final AddDownloadForm(:api, :onAddedMany) = widget;
+    var added = 0;
+    for (final url in urls) {
+      final result = await api.add(
+        AddRequest(url: url, autoStart: start, settings: {..._own}),
+      );
+      if (!result.existed) added++;
+    }
+    onAddedMany(added);
+  }
+
+  /// Continues the unfinished download of this file instead of adding one.
+  Future<void> _continue(String id) async {
+    setState(() => _busy = true);
+    try {
+      await widget.api.changeAddress(
+        id,
+        _url.text,
+        headers: (_own['headers'] as Map?)?.cast(),
+      );
+      widget.onAdded(id, existed: false);
+    } catch (err) {
+      if (mounted) setState(() => _error = tr(describeError(err)));
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -148,11 +217,13 @@ class _AddDownloadFormState extends State<AddDownloadForm> {
   void _set(String key, Object? value) => setState(() {
     value == null ? _own.remove(key) : _own[key] = value;
     if (key == 'headers') _probe();
+    if (key == 'targetPath') _checkSpace();
   });
 
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
+    final many = _many;
     final globals = widget.settings.toJson();
     Object? valueOf(String key) =>
         _own[key] ??
@@ -168,12 +239,15 @@ class _AddDownloadFormState extends State<AddDownloadForm> {
             child: ListView(
               padding: const EdgeInsets.all(Gap.l),
               children: [
-                _label('Address'),
+                _label(many.isEmpty ? tr('Address') : tr('Addresses')),
                 TextField(
                   controller: _url,
                   autofocus: true,
                   style: TextSizes.body,
                   keyboardType: TextInputType.url,
+                  // Enter still submits; more lines only come from pasting.
+                  minLines: 1,
+                  maxLines: 6,
                   decoration: InputDecoration(
                     hintText: 'https://example.com/file.zip',
                     errorText: _error,
@@ -181,22 +255,33 @@ class _AddDownloadFormState extends State<AddDownloadForm> {
                   onSubmitted: (_) => _submit(start: true),
                 ),
                 const SizedBox(height: Gap.s),
-                _lookup(colors),
+                if (many.isNotEmpty)
+                  Text(
+                    tr('{n} downloads with the same options', {
+                      'n': many.length,
+                    }),
+                    style: TextSizes.small.copyWith(color: colors.muted),
+                  )
+                else
+                  _lookup(colors),
+                ..._hints(colors),
                 const SizedBox(height: Gap.m),
-                _label('File name'),
-                TextField(
-                  controller: _name,
-                  style: TextSizes.body,
-                  decoration: InputDecoration(
-                    hintText: _found?.filename ?? 'Chosen by the server',
+                if (many.isEmpty) ...[
+                  _label(tr('File name')),
+                  TextField(
+                    controller: _name,
+                    style: TextSizes.body,
+                    decoration: InputDecoration(
+                      hintText: _found?.filename ?? tr('Chosen by the server'),
+                    ),
+                    onSubmitted: (_) => _submit(start: true),
                   ),
-                  onSubmitted: (_) => _submit(start: true),
-                ),
-                const SizedBox(height: Gap.m),
-                _label('Folder'),
+                  const SizedBox(height: Gap.m),
+                ],
+                _label(tr('Folder')),
                 FolderField(
-                  label: 'Folder',
-                  value: valueOf('targetPath') as String,
+                  label: tr('Folder'),
+                  value: _folder,
                   onChanged: (v) => _set('targetPath', v),
                 ),
                 const SizedBox(height: Gap.s),
@@ -208,7 +293,9 @@ class _AddDownloadFormState extends State<AddDownloadForm> {
                       _showMore ? Icons.expand_less : Icons.expand_more,
                       size: 18,
                     ),
-                    label: Text(_showMore ? 'Fewer options' : 'More options'),
+                    label: Text(
+                      _showMore ? tr('Fewer options') : tr('More options'),
+                    ),
                   ),
                 ),
                 if (_showMore) ...[
@@ -223,9 +310,9 @@ class _AddDownloadFormState extends State<AddDownloadForm> {
                         onChanged: (v) => _set(spec.key, v),
                       ),
                   const SizedBox(height: Gap.s),
-                  _label('Note'),
+                  _label(tr('Note')),
                   CommitField(
-                    label: 'Note',
+                    label: tr('Note'),
                     value: _own['description'] as String? ?? '',
                     maxLines: 3,
                     parse: (s) => s,
@@ -235,7 +322,7 @@ class _AddDownloadFormState extends State<AddDownloadForm> {
                     ),
                   ),
                   const SizedBox(height: Gap.l),
-                  _label('Your own data'),
+                  _label(tr('Your own data')),
                   MapField(
                     values: (_own['metadata'] as Map? ?? const {}).cast(),
                     onChanged: (v) => _set('metadata', v),
@@ -251,17 +338,21 @@ class _AddDownloadFormState extends State<AddDownloadForm> {
               children: [
                 TextButton(
                   onPressed: widget.onCancel,
-                  child: const Text('Cancel'),
+                  child: Text(tr('Cancel')),
                 ),
                 const Spacer(),
                 OutlinedButton(
                   onPressed: _busy ? null : () => _submit(start: false),
-                  child: const Text('Add paused'),
+                  child: Text(tr('Add paused')),
                 ),
                 const SizedBox(width: Gap.s),
                 FilledButton(
                   onPressed: _busy ? null : () => _submit(start: true),
-                  child: const Text('Download'),
+                  child: Text(
+                    many.isEmpty
+                        ? tr('Download')
+                        : tr('Download {n}', {'n': many.length}),
+                  ),
                 ),
               ],
             ),
@@ -276,18 +367,61 @@ class _AddDownloadFormState extends State<AddDownloadForm> {
     child: Text(text, style: TextSizes.body),
   );
 
+  List<Widget> _hints(DlxColors colors) {
+    final found = _found;
+    final size = found?.totalBytes;
+    final free = _free;
+    return [
+      if (size != null && free != null && size > free) ...[
+        const SizedBox(height: Gap.s),
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Icon(Icons.warning_amber, size: 16, color: colors.warn),
+            const SizedBox(width: Gap.s),
+            Expanded(
+              child: Text(
+                tr('Not enough space: {size} needed, {free} free.', {
+                  'size': formatBytes(size),
+                  'free': formatBytes(free),
+                }),
+                style: TextSizes.small.copyWith(color: colors.warn),
+              ),
+            ),
+          ],
+        ),
+      ],
+      if (found?.continues case final id?) ...[
+        const SizedBox(height: Gap.s),
+        Text(
+          tr('An unfinished download of this file is in your list.'),
+          style: TextSizes.small,
+        ),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: TextButton(
+            onPressed: _busy ? null : () => _continue(id),
+            child: Text(tr('Continue it with this address')),
+          ),
+        ),
+      ],
+    ];
+  }
+
   Widget _lookup(DlxColors colors) {
     final found = _found;
     final (text, color) = found != null
         ? (
             [
               found.isHls
-                  ? 'Video stream (HLS)'
+                  ? tr('Video stream (HLS)')
                   : found.totalBytes == null
-                  ? 'Unknown size'
+                  ? tr('Unknown size')
                   : formatBytes(found.totalBytes!),
               if (!found.isHls)
-                found.acceptsRanges ? 'can be resumed' : "can't be resumed",
+                found.acceptsRanges
+                    ? tr('can be resumed')
+                    : tr("can't be resumed"),
               ?found.contentType,
             ].join(' · '),
             colors.muted,
@@ -295,7 +429,7 @@ class _AddDownloadFormState extends State<AddDownloadForm> {
         : _probeError != null
         ? ('$_probeError', colors.warn)
         : _probing
-        ? ('Looking it up…', colors.muted)
+        ? (tr('Looking it up…'), colors.muted)
         : ('', colors.muted);
     return Text(text, style: TextSizes.small.copyWith(color: color));
   }
@@ -316,9 +450,9 @@ Future<void> showAddDialog(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Padding(
-            padding: EdgeInsets.fromLTRB(Gap.l, Gap.l, Gap.l, 0),
-            child: Text('New download', style: TextSizes.title),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(Gap.l, Gap.l, Gap.l, 0),
+            child: Text(tr('New download'), style: TextSizes.title),
           ),
           Expanded(
             child: AddDownloadForm(
@@ -326,11 +460,15 @@ Future<void> showAddDialog(
               settings: service.settings,
               prefill: prefill,
               onCancel: () => Navigator.pop(dialog),
+              onAddedMany: (n) {
+                Navigator.pop(dialog);
+                notify(context, tr('{n} downloads added', {'n': n}));
+              },
               onAdded: (id, {required existed}) {
                 Navigator.pop(dialog);
                 onAdded(id);
                 if (existed) {
-                  notify(context, 'This address is already in your list');
+                  notify(context, tr('This address is already in your list'));
                 }
               },
             ),

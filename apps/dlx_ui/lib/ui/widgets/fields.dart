@@ -4,11 +4,21 @@ import 'package:downloadx/downloadx.dart' show ChunkMode;
 import 'package:file_selector/file_selector.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../l10n/l10n.dart';
+import '../../models/day_range.dart';
 import '../../services/file_actions.dart';
 import '../../util/format.dart';
 import '../theme.dart';
+import 'basics.dart';
 
 enum FieldKind { path, size, duration, integer, number, toggle, chunkMode, map }
+
+/// Every field, for the tests of the translations.
+List<FieldSpec> get allFields => [
+  ...saveFields,
+  ...speedFields,
+  ...networkFields,
+];
 
 /// How one engine setting is presented. The same list drives the global
 /// settings, the options of a new download and those of a running one.
@@ -24,6 +34,8 @@ class FieldSpec {
   });
 
   final String key;
+
+  /// In English; shown through [tr].
   final String label;
   final FieldKind kind;
   final String help;
@@ -155,12 +167,12 @@ class SettingField extends StatelessWidget {
         Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Flexible(child: Text(spec.label, style: TextSizes.body)),
+            Flexible(child: Text(tr(spec.label), style: TextSizes.body)),
             if (inherits && overridden && spec.kind != FieldKind.map)
               Padding(
                 padding: const EdgeInsets.only(left: Gap.xs),
                 child: Tooltip(
-                  message: 'Use the global setting',
+                  message: tr('Use the global setting'),
                   child: InkWell(
                     borderRadius: BorderRadius.circular(4),
                     onTap: () => onChanged(null),
@@ -173,29 +185,14 @@ class SettingField extends StatelessWidget {
               ),
           ],
         ),
-        Text(spec.help, style: TextSizes.small.copyWith(color: colors.muted)),
+        Text(
+          tr(spec.help),
+          style: TextSizes.small.copyWith(color: colors.muted),
+        ),
       ],
     );
     final control = _control();
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: Gap.s),
-      child: wide
-          ? Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                label,
-                const SizedBox(height: Gap.s),
-                control,
-              ],
-            )
-          : Row(
-              children: [
-                Expanded(child: label),
-                const SizedBox(width: Gap.l),
-                control,
-              ],
-            ),
-    );
+    return Labeled(label: label, control: control, below: wide);
   }
 
   Widget _control() {
@@ -207,7 +204,7 @@ class SettingField extends StatelessWidget {
     ) => SizedBox(
       width: 130,
       child: CommitField(
-        label: spec.label,
+        label: tr(spec.label),
         value: shown,
         textAlign: TextAlign.end,
         parse: parse,
@@ -221,24 +218,24 @@ class SettingField extends StatelessWidget {
       FieldKind.path => FolderField(
         value: fallback(''),
         onChanged: onChanged,
-        label: spec.label,
+        label: tr(spec.label),
       ),
       FieldKind.size => text(
         spec.key == 'speedLimit' && value == 0
-            ? 'No limit'
+            ? tr('No limit')
             : editBytes(fallback(0)),
-        (s) => s.trim().toLowerCase() == 'no limit' || s.trim().isEmpty
+        (s) => s.trim() == tr('No limit') || s.trim().isEmpty
             ? atLeast(0)
             : atLeast(parseBytes(s)),
-        'A size, for example 2 MB',
+        tr('A size, for example 2 MB'),
       ),
       FieldKind.duration => text(
         editDuration(fallback(0)),
         (s) => atLeast(parseDuration(s)),
-        'A time, for example 30 s',
+        tr('A time, for example 30 s'),
       ),
       FieldKind.integer => _Stepper(
-        label: spec.label,
+        label: tr(spec.label),
         value: fallback(0),
         min: spec.min,
         onChanged: onChanged,
@@ -249,14 +246,14 @@ class SettingField extends StatelessWidget {
           final v = num.tryParse(s.trim().replaceAll(',', '.'));
           return v != null && v >= spec.min ? v : null;
         },
-        'A number of at least ${spec.min}',
+        tr('A number of at least {n}', {'n': spec.min}),
       ),
       FieldKind.toggle => Switch(value: fallback(false), onChanged: onChanged),
       FieldKind.chunkMode => SegmentedButton<bool>(
         showSelectedIcon: false,
-        segments: const [
-          ButtonSegment(value: false, label: Text('Automatic')),
-          ButtonSegment(value: true, label: Text('Single')),
+        segments: [
+          ButtonSegment(value: false, label: Text(tr('Automatic'))),
+          ButtonSegment(value: true, label: Text(tr('Single'))),
         ],
         selected: {value == ChunkMode.single.name},
         onSelectionChanged: (s) =>
@@ -355,6 +352,35 @@ class _CommitFieldState extends State<CommitField> {
   );
 }
 
+/// A time of the day.
+class ClockField extends StatelessWidget {
+  const ClockField({
+    super.key,
+    required this.label,
+    required this.value,
+    required this.onChanged,
+  });
+
+  final String label;
+
+  /// Minutes since midnight.
+  final int value;
+  final ValueChanged<Object?> onChanged;
+
+  @override
+  Widget build(BuildContext context) => SizedBox(
+    width: 76,
+    child: CommitField(
+      label: label,
+      value: formatClock(value),
+      textAlign: TextAlign.center,
+      parse: parseClock,
+      expected: '09:30',
+      onCommit: onChanged,
+    ),
+  );
+}
+
 class _Stepper extends StatelessWidget {
   const _Stepper({
     required this.label,
@@ -373,7 +399,7 @@ class _Stepper extends StatelessWidget {
     mainAxisSize: MainAxisSize.min,
     children: [
       IconButton(
-        tooltip: 'Less',
+        tooltip: tr('Less'),
         onPressed: value > min ? () => onChanged(value - 1) : null,
         icon: const Icon(Icons.remove),
       ),
@@ -392,7 +418,7 @@ class _Stepper extends StatelessWidget {
         ),
       ),
       IconButton(
-        tooltip: 'More',
+        tooltip: tr('More'),
         onPressed: () => onChanged(value + 1),
         icon: const Icon(Icons.add),
       ),
@@ -423,7 +449,7 @@ class FolderField extends StatelessWidget {
           value: value,
           enabled: enabled,
           parse: (s) => s.trim().isEmpty ? null : s.trim(),
-          expected: 'Enter a folder',
+          expected: tr('Enter a folder'),
           onCommit: onChanged,
         ),
       ),
@@ -431,7 +457,7 @@ class FolderField extends StatelessWidget {
         const SizedBox(width: Gap.s),
         OutlinedButton(
           onPressed: enabled ? _browse : null,
-          child: const Text('Browse'),
+          child: Text(tr('Browse')),
         ),
       ],
     ],
@@ -516,11 +542,11 @@ class _MapFieldState extends State<MapField> {
             },
             child: Row(
               children: [
-                Expanded(flex: 2, child: _field(row.$1, 'Name')),
+                Expanded(flex: 2, child: _field(row.$1, tr('Name'))),
                 const SizedBox(width: Gap.s),
-                Expanded(flex: 3, child: _field(row.$2, 'Value')),
+                Expanded(flex: 3, child: _field(row.$2, tr('Value'))),
                 IconButton(
-                  tooltip: 'Remove',
+                  tooltip: tr('Remove'),
                   icon: const Icon(Icons.close),
                   onPressed: () {
                     setState(() => _rows.removeAt(i));
@@ -534,7 +560,7 @@ class _MapFieldState extends State<MapField> {
       TextButton.icon(
         onPressed: () => setState(() => _rows.add(_row('', ''))),
         icon: const Icon(Icons.add, size: 17),
-        label: const Text('Add'),
+        label: Text(tr('Add')),
       ),
     ],
   );

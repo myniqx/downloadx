@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:downloadx/downloadx.dart' show DiagnosticLevel;
 import 'package:flutter/foundation.dart' show ChangeNotifier;
 
+import '../l10n/l10n.dart';
 import '../models/download_info.dart';
 import '../models/download_item.dart';
 import '../models/settings.dart';
@@ -63,10 +64,10 @@ class BridgeClient extends ChangeNotifier implements DownloadsApi {
         request = WindowRequest.fromJson(
           msg['request'] as Map<String, dynamic>,
         );
-        settings = _readSettings(msg);
+        _useSettings(msg);
         _ready.complete();
       case 'settings':
-        settings = _readSettings(msg);
+        _useSettings(msg);
         notifyListeners();
       case 'info':
         final info = DownloadInfo.fromJson(msg['info'] as Map<String, dynamic>);
@@ -90,10 +91,13 @@ class BridgeClient extends ChangeNotifier implements DownloadsApi {
     }
   }
 
-  static Settings _readSettings(Map<String, dynamic> msg) => Settings.fromJson(
-    msg['settings'] as Map<String, dynamic>,
-    fallback: const Settings(targetPath: '', mcpToken: ''),
-  );
+  void _useSettings(Map<String, dynamic> msg) {
+    settings = Settings.fromJson(
+      msg['settings'] as Map<String, dynamic>,
+      fallback: const Settings(targetPath: '', mcpToken: ''),
+    );
+    useLanguage(settings.language);
+  }
 
   void _onClosed() {
     connected = false;
@@ -131,7 +135,19 @@ class BridgeClient extends ChangeNotifier implements DownloadsApi {
       );
 
   @override
-  Future<void> start(String id) => _call('start', {'id': id});
+  Future<void> start(String id, {bool now = false}) =>
+      _call('start', {'id': id, 'now': now});
+
+  @override
+  Future<void> changeAddress(
+    String id,
+    String url, {
+    Map<String, String>? headers,
+  }) => _call('changeAddress', {'id': id, 'url': url, 'headers': headers});
+
+  @override
+  Future<int?> freeSpace(String folder) async =>
+      await _call('freeSpace', {'folder': folder}) as int?;
 
   @override
   Future<void> pause(String id) => _call('pause', {'id': id});

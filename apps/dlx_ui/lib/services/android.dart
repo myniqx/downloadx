@@ -2,10 +2,12 @@ import 'dart:async';
 
 import 'package:flutter/services.dart';
 
+import '../l10n/l10n.dart';
 import '../models/download_info.dart';
 import '../util/format.dart';
 import 'download_service.dart';
 import 'downloads_api.dart';
+import 'finish_watcher.dart';
 
 /// The other end is AppHost.kt.
 const androidChannel = MethodChannel('dlx/android');
@@ -16,6 +18,11 @@ Future<String> androidDownloadsFolder() async =>
 
 Future<void> androidOpenFile(String path) => _open('openFile', path);
 
+Future<void> androidOpenLink(String url) => _open('openLink', url);
+
+Future<int?> androidFreeBytes(String folder) =>
+    androidChannel.invokeMethod<int>('freeBytes', folder);
+
 /// Android can't open a certain folder, only its Downloads app.
 Future<void> androidOpenDownloads() => _open('openDownloads');
 
@@ -23,7 +30,7 @@ Future<void> _open(String method, [String? path]) async {
   try {
     await androidChannel.invokeMethod<void>(method, path);
   } on PlatformException catch (e) {
-    throw RequestError(e.message ?? 'Android could not open it');
+    throw RequestError(e.message ?? tr('Android could not open it'));
   }
 }
 
@@ -35,8 +42,7 @@ class AndroidHost {
   final DownloadService _service;
   final void Function(AddRequest) onShared;
 
-  /// The last phase of each download, to see which ones just ended.
-  final Map<String, Phase> _phases = {};
+  FinishWatcher? _watcher;
   bool _active = false;
   bool _askedNotifications = false;
   DateTime _lastUpdate = DateTime(0);
@@ -46,10 +52,9 @@ class AndroidHost {
 
   Future<void> start() async {
     androidChannel.setMethodCallHandler(_onCall);
-    for (final item in _service.items) {
-      _phases[item.id] = item.info.phase;
-    }
+    _watcher = FinishWatcher(_service, _finished);
     _service.addListener(_changed);
+    _changed(); // downloads may have continued from the last time
     _service.ticker.addListener(_progress);
     // Also what arrived while we were starting.
     await _takeShared();
@@ -59,6 +64,7 @@ class AndroidHost {
 
   void dispose() {
     androidChannel.setMethodCallHandler(null);
+    _watcher?.dispose();
     _service.removeListener(_changed);
     _service.ticker.removeListener(_progress);
   }
@@ -75,8 +81,8 @@ class AndroidHost {
         _service.pauseAll();
         _notify(
           'paused',
-          'Downloads paused',
-          'Android limits the time in the background. Open dlx to resume.',
+          tr('Downloads paused'),
+          tr('Android limits the time in the background. Open dlx to resume.'),
         );
     }
   }
@@ -87,22 +93,8 @@ class AndroidHost {
   }
 
   void _changed() {
-    final items = _service.items;
-    for (final item in items) {
-      final info = item.info;
-      final before = _phases[info.id];
-      _phases[info.id] = info.phase;
-      if (before == null || before == info.phase) continue;
-      if (info.phase == Phase.completed) {
-        _completed(info);
-      } else if (info.phase == Phase.failed) {
-        _notify(info.id, info.filename, info.error ?? 'Download failed');
-      }
-    }
-    final ids = {for (final item in items) item.id};
-    _phases.removeWhere((id, _) => !ids.contains(id));
-
-    final active = items.any((item) => item.info.phase.canPause);
+    _sendTexts();
+    final active = _service.items.any((item) => item.info.phase.canPause);
     if (active == _active) return;
     _active = active;
     if (!active) {
@@ -117,18 +109,26 @@ class AndroidHost {
     _progress();
   }
 
-  void _completed(DownloadInfo info) {
-    if (info.streams.isNotEmpty) {
-      _notify(info.id, info.filename, 'Choose a quality to download');
-      return;
-    }
+  void _finished(DownloadInfo info) {
     // Lists the file in other apps right away.
-    _send('scan', _service.pathOf(info.id));
-    _notify(
-      info.id,
-      info.filename,
-      'Download complete · ${formatBytes(info.downloadedBytes)}',
-    );
+    if (info.phase == Phase.completed && info.streams.isEmpty) {
+      _send('scan', _service.pathOf(info.id));
+    }
+    _notify(info.id, info.filename, describeFinish(info));
+  }
+
+  /// The language of [_sendTexts] last time.
+  String? _textsIn;
+
+  /// What the notification itself says, in the language of the app.
+  void _sendTexts() {
+    if (_textsIn == language) return;
+    _textsIn = language;
+    _send('texts', {
+      'pauseAll': tr('Pause all'),
+      'progress': tr('Progress'),
+      'results': tr('Finished and failed downloads'),
+    });
   }
 
   void _progress() {
@@ -172,7 +172,7 @@ Map<String, Object?> describeProgress(List<DownloadInfo> active) {
   return {
     'title': active.length == 1
         ? active.single.filename
-        : '${active.length} downloads',
+        : tr('{n} downloads', {'n': active.length}),
     'text': [
       if (fraction != null) '${(fraction * 100).floor()}%',
       if (fraction == null && done > 0) formatBytes(done),
@@ -184,22 +184,5 @@ Map<String, Object?> describeProgress(List<DownloadInfo> active) {
 
 /// The first link in a shared text; apps often add a title or a sentence.
 /// Without a link the text itself, so the user sees what came in.
-String sharedAddress(String text) {
-  final match = RegExp(
-    r'https?://[^\s<>"]+',
-    caseSensitive: false,
-  ).firstMatch(text);
-  if (match == null) return text.trim().split('\n').first;
-  var url = match[0]!;
-  // Punctuation of the sentence around it, but not the end of "File_(1)".
-  while (RegExp(r'''[.,;:!?'*)\]}]$''').hasMatch(url)) {
-    final last = url[url.length - 1];
-    final open = const {')': '(', ']': '[', '}': '{'}[last];
-    if (open != null &&
-        open.allMatches(url).length >= last.allMatches(url).length) {
-      break;
-    }
-    url = url.substring(0, url.length - 1);
-  }
-  return url;
-}
+String sharedAddress(String text) =>
+    findAddresses(text).firstOrNull ?? text.trim().split('\n').first;

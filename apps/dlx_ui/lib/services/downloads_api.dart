@@ -2,6 +2,30 @@ import 'dart:io';
 
 import 'package:downloadx/downloadx.dart';
 
+/// Every web address in [text], without repetitions.
+List<String> findAddresses(String text) => {
+  for (final m in RegExp(
+    r'https?://[^\s<>"]+',
+    caseSensitive: false,
+  ).allMatches(text))
+    _withoutPunctuation(m[0]!),
+}.toList();
+
+/// Drops what belongs to the sentence around a link, but not the end of
+/// "File_(1)".
+String _withoutPunctuation(String url) {
+  while (RegExp(r"""[.,;:!?'*)\]}]$""").hasMatch(url)) {
+    final last = url[url.length - 1];
+    final open = const {')': '(', ']': '[', '}': '{'}[last];
+    if (open != null &&
+        open.allMatches(url).length >= last.allMatches(url).length) {
+      break;
+    }
+    url = url.substring(0, url.length - 1);
+  }
+  return url;
+}
+
 /// A mistake in a request, worded for the person or agent who made it.
 class RequestError implements Exception {
   const RequestError(this.message);
@@ -53,6 +77,7 @@ class ProbeSummary {
     required this.contentType,
     required this.isHls,
     required this.finalUrl,
+    this.continues,
   });
 
   final String filename;
@@ -62,7 +87,11 @@ class ProbeSummary {
   final bool isHls;
   final String finalUrl;
 
-  factory ProbeSummary.of(ProbeResult p) => ProbeSummary(
+  /// An unfinished download of the same file from another address.
+  final String? continues;
+
+  factory ProbeSummary.of(ProbeResult p, {String? continues}) => ProbeSummary(
+    continues: continues,
     filename: p.filename,
     totalBytes: p.totalSize,
     acceptsRanges: p.acceptsRanges,
@@ -78,6 +107,7 @@ class ProbeSummary {
     'contentType': contentType,
     'isHls': isHls,
     'finalUrl': finalUrl,
+    'continues': ?continues,
   };
 
   factory ProbeSummary.fromJson(Map<String, dynamic> j) => ProbeSummary(
@@ -87,6 +117,7 @@ class ProbeSummary {
     contentType: j['contentType'] as String?,
     isHls: j['isHls'] as bool,
     finalUrl: j['finalUrl'] as String,
+    continues: j['continues'] as String?,
   );
 }
 
@@ -97,9 +128,22 @@ typedef LogLine = ({int timestamp, DiagnosticLevel level, String message});
 abstract interface class DownloadsApi {
   Future<({String id, bool existed})> add(AddRequest request);
   Future<ProbeSummary> probe(String url, Map<String, String> headers);
-  Future<void> start(String id);
+
+  /// With [now] it doesn't wait for the scheduled hours.
+  Future<void> start(String id, {bool now = false});
   Future<void> pause(String id);
   Future<void> restart(String id);
+
+  /// Continues an unfinished download from another [url] of the same file.
+  /// [headers] replace those of the download.
+  Future<void> changeAddress(
+    String id,
+    String url, {
+    Map<String, String>? headers,
+  });
+
+  /// Bytes that can be downloaded into [folder]; null when that isn't known.
+  Future<int?> freeSpace(String folder);
 
   /// Takes the download off the list. A finished file is kept unless
   /// [deleteFile] is set.
