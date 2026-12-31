@@ -43,6 +43,15 @@ export const UNKNOWN_SIZE_LENGTH = Number.MAX_SAFE_INTEGER;
  */
 export const STALL_RECOVERY_MS = 15_000;
 
+/** Interval of progress events and stall checks while chunks are running. */
+export const PROGRESS_INTERVAL_MS = 500;
+
+/** Every how many progress intervals the meta sidecar is saved (2 s). */
+export const PERSIST_EVERY_TICKS = 4;
+
+/** Upper bound for a server-requested `Retry-After` delay. */
+export const MAX_RETRY_AFTER_MS = 5 * 60_000;
+
 /**
  * Threshold ratios used by the chunk-quality classifier.
  *

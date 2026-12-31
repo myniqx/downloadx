@@ -1,47 +1,19 @@
-/// A fixed-capacity ring of speed frames. Each frame maps a series id
-/// (download id) to its bytes/sec at that instant, plus the global speed
-/// limit active at that moment (null = unlimited).
+/// The most recent speeds, one frame per tick. A frame maps a series (a chunk
+/// or a download) to its bytes per second.
 class SpeedHistory {
+  SpeedHistory({this.capacity = 90});
+
   final int capacity;
-  final List<Map<String, double>> _frames = [];
-  final List<double?> _limits = [];
+  final List<Map<String, double>> frames = [];
 
-  SpeedHistory({this.capacity = 120}) {
-    for (var i = 0; i < capacity; i++) {
-      _frames.add({});
-      _limits.add(null);
-    }
-  }
+  /// Changes with every frame, so painters know when to repaint.
+  int revision = 0;
 
-  void push(Map<String, double> frame, {double? speedLimit}) {
-    _frames.add(frame);
-    _limits.add(speedLimit == 0 ? null : speedLimit);
-    while (_frames.length > capacity) {
-      _frames.removeAt(0);
-      _limits.removeAt(0);
-    }
-  }
+  bool get isFlat => frames.every((frame) => frame.isEmpty);
 
-  List<Map<String, double>> get frames => _frames;
-
-  /// Speed limit value for each frame (parallel to [frames]).
-  List<double?> get limits => _limits;
-
-  /// Largest stacked total across all frames — natural Y auto-scale bound.
-  double get peakTotal {
-    var peak = 0.0;
-    for (final f in _frames) {
-      var sum = 0.0;
-      for (final v in f.values) {
-        sum += v;
-      }
-      if (sum > peak) peak = sum;
-    }
-    return peak;
-  }
-
-  void clear() {
-    _frames.clear();
-    _limits.clear();
+  void push(Map<String, double> frame) {
+    frames.add(frame);
+    if (frames.length > capacity) frames.removeAt(0);
+    revision++;
   }
 }

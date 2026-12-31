@@ -10,13 +10,87 @@
 struct _MyApplication {
   GtkApplication parent_instance;
   char** dart_entrypoint_arguments;
+  FlMethodChannel* drop_channel;
 };
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
 
+// Started at login: the window stays hidden until the app shows it.
+static gboolean starts_hidden(MyApplication* self) {
+  return self->dart_entrypoint_arguments != nullptr &&
+         g_strv_contains(self->dart_entrypoint_arguments, "--hidden");
+}
+
 // Called when first Flutter frame received.
 static void first_frame_cb(MyApplication* self, FlView* view) {
+  if (starts_hidden(self)) return;
   gtk_widget_show(gtk_widget_get_toplevel(GTK_WIDGET(view)));
+}
+
+// Links dragged onto the window. The other end is lib/services/link_drop.dart.
+
+static void send_drop(MyApplication* self, const gchar* method,
+                      const gchar* text) {
+  g_autoptr(FlValue) value =
+      text != nullptr ? fl_value_new_string(text) : fl_value_new_null();
+  fl_method_channel_invoke_method(self->drop_channel, method, value, nullptr,
+                                  nullptr, nullptr);
+}
+
+static gboolean drag_motion_cb(GtkWidget* widget, GdkDragContext* context,
+                               gint x, gint y, guint time,
+                               MyApplication* self) {
+  if (gtk_drag_dest_find_target(widget, context, nullptr) == GDK_NONE) {
+    return FALSE;
+  }
+  gdk_drag_status(context, GDK_ACTION_COPY, time);
+  send_drop(self, "over", nullptr);
+  return TRUE;
+}
+
+static void drag_leave_cb(GtkWidget* widget, GdkDragContext* context,
+                          guint time, MyApplication* self) {
+  send_drop(self, "leave", nullptr);
+}
+
+static gboolean drag_drop_cb(GtkWidget* widget, GdkDragContext* context,
+                             gint x, gint y, guint time, MyApplication* self) {
+  GdkAtom target = gtk_drag_dest_find_target(widget, context, nullptr);
+  if (target == GDK_NONE) return FALSE;
+  gtk_drag_get_data(widget, context, target, time);
+  return TRUE;
+}
+
+static void drag_data_received_cb(GtkWidget* widget, GdkDragContext* context,
+                                  gint x, gint y, GtkSelectionData* data,
+                                  guint info, guint time,
+                                  MyApplication* self) {
+  g_autofree gchar* text = nullptr;
+  g_auto(GStrv) uris = gtk_selection_data_get_uris(data);
+  if (uris != nullptr) {
+    text = g_strjoinv("\n", uris);
+  } else {
+    text = reinterpret_cast<gchar*>(gtk_selection_data_get_text(data));
+  }
+  if (text != nullptr) send_drop(self, "drop", text);
+  gtk_drag_finish(context, text != nullptr, FALSE, time);
+}
+
+static void accept_drops(MyApplication* self, GtkWidget* window, FlView* view) {
+  g_autoptr(FlStandardMethodCodec) codec = fl_standard_method_codec_new();
+  self->drop_channel = fl_method_channel_new(
+      fl_engine_get_binary_messenger(fl_view_get_engine(view)), "dlx/drop",
+      FL_METHOD_CODEC(codec));
+  // The handlers decide, because the link is only read after the drop.
+  gtk_drag_dest_set(window, static_cast<GtkDestDefaults>(0), nullptr, 0,
+                    GDK_ACTION_COPY);
+  gtk_drag_dest_add_uri_targets(window);
+  gtk_drag_dest_add_text_targets(window);
+  g_signal_connect(window, "drag-motion", G_CALLBACK(drag_motion_cb), self);
+  g_signal_connect(window, "drag-leave", G_CALLBACK(drag_leave_cb), self);
+  g_signal_connect(window, "drag-drop", G_CALLBACK(drag_drop_cb), self);
+  g_signal_connect(window, "drag-data-received",
+                   G_CALLBACK(drag_data_received_cb), self);
 }
 
 // Implements GApplication::activate.
@@ -45,11 +119,11 @@ static void my_application_activate(GApplication* application) {
   if (use_header_bar) {
     GtkHeaderBar* header_bar = GTK_HEADER_BAR(gtk_header_bar_new());
     gtk_widget_show(GTK_WIDGET(header_bar));
-    gtk_header_bar_set_title(header_bar, "dlx_ui");
+    gtk_header_bar_set_title(header_bar, "dlx");
     gtk_header_bar_set_show_close_button(header_bar, TRUE);
     gtk_window_set_titlebar(window, GTK_WIDGET(header_bar));
   } else {
-    gtk_window_set_title(window, "dlx_ui");
+    gtk_window_set_title(window, "dlx");
   }
 
   gtk_window_set_default_size(window, 1280, 720);
@@ -74,6 +148,7 @@ static void my_application_activate(GApplication* application) {
   gtk_widget_realize(GTK_WIDGET(view));
 
   fl_register_plugins(FL_PLUGIN_REGISTRY(view));
+  accept_drops(self, GTK_WIDGET(window), view);
 
   gtk_widget_grab_focus(GTK_WIDGET(view));
 }
@@ -121,6 +196,7 @@ static void my_application_shutdown(GApplication* application) {
 static void my_application_dispose(GObject* object) {
   MyApplication* self = MY_APPLICATION(object);
   g_clear_pointer(&self->dart_entrypoint_arguments, g_strfreev);
+  g_clear_object(&self->drop_channel);
   G_OBJECT_CLASS(my_application_parent_class)->dispose(object);
 }
 

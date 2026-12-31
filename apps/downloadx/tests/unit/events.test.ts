@@ -65,7 +65,7 @@ describe('TypedEventEmitter', () => {
     expect(ok).toHaveBeenCalledOnce();
     expect(errors).toHaveLength(1);
     expect(errors[0]?.event).toBe('tick');
-    expect((errors[0]?.err as Error).message).toBe('boom');
+    expect((errors[0]?.err as Error | undefined)?.message).toBe('boom');
   });
 
   it('listenerCount reflects add/remove', () => {

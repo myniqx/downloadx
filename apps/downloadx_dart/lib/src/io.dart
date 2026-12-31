@@ -206,6 +206,10 @@ abstract class DownloadxIo {
   /// Optional: enables final size verification before rename. Null = absent.
   Future<int> Function(String path)? get fileSize => null;
 
+  /// Optional: copies a file. Used when [rename] fails across devices; without
+  /// it the whole file goes through memory. Null = absent.
+  Future<void> Function(String from, String to)? get copyFile => null;
+
   /// Optional: concatenates HLS segment files into a single output file. Falls back to binary concat if absent.
   Future<void> Function(List<String> segments, String output)? get concatSegments => null;
 }

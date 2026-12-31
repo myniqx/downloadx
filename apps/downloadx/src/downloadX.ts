@@ -1,9 +1,10 @@
 import { DEFAULT_CONFIG } from './constants.js';
 import { Download } from './download.js';
 import { TypedEventEmitter } from './events.js';
-import { listMetaFiles, loadLogs, persistMeta } from './meta.js';
+import { listMetaFiles, loadLogs } from './meta.js';
 import { Throttle } from './throttle.js';
 import type {
+  ChunkMode,
   DlxContext,
   DownloadDescription,
   DownloadEventMap,
@@ -39,10 +40,16 @@ export class DownloadX implements DlxContext {
    * Manager-wide bandwidth cap shared by ALL downloads (capacity 0 =
    * unlimited). Per-download `speedLimit` still applies on top.
    */
-  private readonly _sharedThrottle = new Throttle(0);
+  private readonly _sharedThrottle: Throttle;
+  /** Removals in progress; re-adding the same id waits for them. */
+  private readonly clearing = new Map<string, Promise<void>>();
+  /** Running downloads whose end will wake up the queue. */
+  private readonly watched = new Set<Download>();
 
   constructor(config: DownloadXConfig) {
-    this.baseConfig = config;
+    // Setters change these values, so don't write into the caller's objects.
+    this.baseConfig = { ...config, headers: { ...config.headers } };
+    this._sharedThrottle = new Throttle(config.speedLimit ?? DEFAULT_CONFIG.speedLimit);
     this._maxParallel = config.maxParallel ?? DEFAULT_CONFIG.maxParallel;
     this._targetPath = config.targetPath;
     this._cachePath = config.cachePath ?? config.targetPath;
@@ -74,20 +81,22 @@ export class DownloadX implements DlxContext {
    * it never reached the probe stage.
    */
   async addUrl(url: string, options: DownloadOptions = {}): Promise<Download> {
-    const id = options.id ?? hashUrl(url);
-    const existing = this.downloads.get(id);
+    let id = options.id ?? hashUrl(url);
+    await this.clearing.get(id);
+    let existing = this.downloads.get(id);
+    // The id may belong to a download that has moved on to another address.
+    while (options.id === undefined && existing !== undefined && existing.url !== url) {
+      id = hashUrl(id);
+      await this.clearing.get(id);
+      existing = this.downloads.get(id);
+    }
     if (existing) return existing;
     const download = new Download(id, url, options, this);
     const unrelay = download.emitter.pipeTo(this.emitter, RELAYED_EVENTS);
     this.downloads.set(id, download);
     this.unrelay.set(id, unrelay);
 
-    await this.baseConfig.io.mkdir(this._cachePath);
-    await persistMeta(
-      this.baseConfig.io,
-      { dir: this._cachePath, id },
-      download.meta,
-    );
+    await download.persist();
 
     // TODO: add cli global config autoStart...
     if (options.autoStart === true) {
@@ -108,19 +117,35 @@ export class DownloadX implements DlxContext {
     this.pump();
   }
 
+  /** Ids of the downloads waiting for a free slot, next one first. */
+  get queued(): string[] {
+    return this.queue.map((d) => d.id);
+  }
+
+  /**
+   * Move a waiting download to `position` in the queue, 0 being next. Returns
+   * false when it isn't waiting.
+   */
+  moveInQueue(id: string, position: number): boolean {
+    const from = this.queue.findIndex((d) => d.id === id);
+    if (from === -1) return false;
+    const [download] = this.queue.splice(from, 1);
+    const to = Math.min(Math.max(position, 0), this.queue.length);
+    this.queue.splice(to, 0, download!);
+    return true;
+  }
+
   /** Pause one (or all, when `id` omitted) downloads. */
   pause(id?: string): void {
     if (id === undefined) {
-      for (const d of this.downloads.values()) d.pause();
       this.queue.length = 0;
+      for (const d of this.downloads.values()) d.pause();
       return;
     }
     const d = this.downloads.get(id);
     if (d === undefined) return;
     d.pause();
-    // Remove from queue if it was waiting.
-    const idx = this.queue.indexOf(d);
-    if (idx !== -1) this.queue.splice(idx, 1);
+    this.dequeue(d);
   }
 
   /**
@@ -130,21 +155,27 @@ export class DownloadX implements DlxContext {
    */
   async clear(id?: string): Promise<void> {
     if (id === undefined) {
-      await Promise.all(Array.from(this.downloads.values()).map((d) => d.clear()));
-      for (const unrelay of this.unrelay.values()) unrelay();
-      this.unrelay.clear();
-      this.downloads.clear();
+      // Empty the queue first, or finishing runs would launch what's in it.
       this.queue.length = 0;
+      await Promise.all(Array.from(this.downloads.keys()).map((key) => this.remove(key)));
       return;
     }
-    const d = this.downloads.get(id);
-    if (d === undefined) return;
-    await d.clear();
-    this.unrelay.get(id)?.();
-    this.unrelay.delete(id);
+    await (this.clearing.get(id) ?? this.remove(id));
+  }
+
+  private remove(id: string): Promise<void> {
+    const download = this.downloads.get(id);
+    if (download === undefined) return Promise.resolve();
     this.downloads.delete(id);
-    const idx = this.queue.indexOf(d);
-    if (idx !== -1) this.queue.splice(idx, 1);
+    this.dequeue(download);
+    const unrelay = this.unrelay.get(id);
+    this.unrelay.delete(id);
+    const removal = download.clear().finally(() => {
+      unrelay?.();
+      this.clearing.delete(id);
+    });
+    this.clearing.set(id, removal);
+    return removal;
   }
 
   get(id: string): Download | undefined {
@@ -249,13 +280,54 @@ export class DownloadX implements DlxContext {
    * null values remove that header key. Pass null to clear all global headers.
    */
   setHeaders(patch: Record<string, string | null> | null): void {
-    if (patch === null) { this.baseConfig.headers = {}; return; }
-    const current = this.baseConfig.headers ?? {};
+    if (patch === null) {
+      this.baseConfig.headers = {};
+      return;
+    }
+    const current = { ...this.baseConfig.headers };
     for (const [k, v] of Object.entries(patch)) {
       if (v === null) delete current[k];
       else current[k] = v;
     }
     this.baseConfig.headers = current;
+  }
+
+  /** Chunking strategy for downloads without their own `chunkMode`. */
+  get chunkMode(): ChunkMode {
+    return this.baseConfig.chunkMode ?? DEFAULT_CONFIG.chunkMode;
+  }
+
+  /** Chunking strategy; `single` stops further splits. `null` restores the default.
+   *  Downloads with their own value keep it unless `override` is set. */
+  setChunkMode(value: ChunkMode | null, override = false): void {
+    this.baseConfig.chunkMode = value ?? DEFAULT_CONFIG.chunkMode;
+    if (override) for (const dl of this.downloads.values()) dl.setChunkMode(null);
+  }
+
+  /** Retries per request before it fails; takes effect on the next failure. `null` restores the default.
+   *  Downloads with their own value keep it unless `override` is set. */
+  setMaxRetries(value: number | null, override = false): void {
+    this.baseConfig.maxRetries = value ?? DEFAULT_CONFIG.maxRetries;
+    if (override) for (const dl of this.downloads.values()) dl.setMaxRetries(null);
+  }
+
+  /** Base delay (ms) between retries; takes effect on the next request. `null` restores the default.
+   *  Downloads with their own value keep it unless `override` is set. */
+  setRetryDelay(value: number | null, override = false): void {
+    this.baseConfig.retryDelay = value ?? DEFAULT_CONFIG.retryDelay;
+    if (override) for (const dl of this.downloads.values()) dl.setRetryDelay(null);
+  }
+
+  /** Multiplier applied to the delay after every retry. `null` restores the default.
+   *  Downloads with their own value keep it unless `override` is set. */
+  setRetryBackoff(value: number | null, override = false): void {
+    this.baseConfig.retryBackoff = value ?? DEFAULT_CONFIG.retryBackoff;
+    if (override) for (const dl of this.downloads.values()) dl.setRetryBackoff(null);
+  }
+
+  /** Network idle timeout (ms) for all downloads. `null` restores the default. */
+  setRequestTimeout(ms: number | null): void {
+    this.baseConfig.requestTimeout = ms ?? DEFAULT_CONFIG.requestTimeout;
   }
 
   get maxRetries(): number {
@@ -305,32 +377,48 @@ export class DownloadX implements DlxContext {
       requestTimeout: this.baseConfig.requestTimeout ?? DEFAULT_CONFIG.requestTimeout,
       chunkMode: this.baseConfig.chunkMode ?? DEFAULT_CONFIG.chunkMode,
       journal: this.baseConfig.journal ?? false,
-      headers: this.baseConfig.headers ?? {},
+      headers: { ...this.baseConfig.headers },
     };
   }
 
   private enqueue(download: Download): void {
-    if (download.state === 'completed' || download.state === 'downloading') return;
-    if (this.queue.includes(download)) return;
-    this.queue.push(download);
+    if (download.state === 'completed') return;
+    // A download that is still pausing has to run again afterwards.
+    if (download.isRunning && !download.isStopping) return;
+    if (!this.queue.includes(download)) this.queue.push(download);
   }
 
+  private dequeue(download: Download): void {
+    const idx = this.queue.indexOf(download);
+    if (idx !== -1) this.queue.splice(idx, 1);
+  }
+
+  /** Starts queued downloads while fewer than `maxParallel` are running. */
   private pump(): void {
-    const active = Array.from(this.downloads.values()).filter(
-      (d) => d.state === 'downloading' || d.state === 'probing',
-    );
-    let slots = Math.max(0, this._maxParallel - active.length);
-    while (slots > 0 && this.queue.length > 0) {
+    let running = 0;
+    for (const d of this.downloads.values()) {
+      if (!d.isRunning) continue;
+      running += 1;
+      this.watch(d);
+    }
+    while (running < this._maxParallel) {
       const next = this.queue.shift();
       if (next === undefined) break;
-      slots -= 1;
-      void next.start().finally(() => {
-        // A slot just freed up — wake up anyone else in the queue.
-        this.pump();
-      });
+      void next.start();
+      this.watch(next);
+      running += 1;
     }
   }
 
+  /** Pumps the queue once `download` ends, no matter who started it. */
+  private watch(download: Download): void {
+    if (this.watched.has(download)) return;
+    this.watched.add(download);
+    void download.whenIdle().then(() => {
+      this.watched.delete(download);
+      this.pump();
+    });
+  }
 }
 
 /**

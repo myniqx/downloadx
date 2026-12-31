@@ -56,6 +56,9 @@ abstract class GlobalConfig extends DownloadConfig {
   /// Minimum bytes remaining before a chunk can be split.
   int get minChunkSize;
 
+  /// Chunking strategy for downloads without their own override.
+  ChunkMode get chunkMode;
+
   /// Whether NDJSON diagnostic journal writing is enabled.
   bool get journal;
 

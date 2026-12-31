@@ -72,31 +72,31 @@ describe('parseMasterPlaylist', () => {
   it('sorts streams by bandwidth descending', () => {
     const { streams } = parseMasterPlaylist(MASTER_ABSOLUTE, BASE);
     expect(streams).toHaveLength(3);
-    expect(streams[0].bandwidth).toBe(2800000);
-    expect(streams[1].bandwidth).toBe(1400000);
-    expect(streams[2].bandwidth).toBe(600000);
+    expect(streams[0]!.bandwidth).toBe(2800000);
+    expect(streams[1]!.bandwidth).toBe(1400000);
+    expect(streams[2]!.bandwidth).toBe(600000);
   });
 
   it('parses resolution and codecs', () => {
     const { streams } = parseMasterPlaylist(MASTER_ABSOLUTE, BASE);
-    expect(streams[0].resolution).toBe('1920x1080');
-    expect(streams[0].codecs).toBe('avc1.640028,mp4a.40.2');
+    expect(streams[0]!.resolution).toBe('1920x1080');
+    expect(streams[0]!.codecs).toBe('avc1.640028,mp4a.40.2');
   });
 
   it('keeps absolute URIs unchanged', () => {
     const { streams } = parseMasterPlaylist(MASTER_ABSOLUTE, BASE);
-    expect(streams[0].uri).toBe('https://cdn.example.com/hls/1080p/index.m3u8');
+    expect(streams[0]!.uri).toBe('https://cdn.example.com/hls/1080p/index.m3u8');
   });
 
   it('resolves relative URIs against base URL', () => {
     const { streams } = parseMasterPlaylist(MASTER_RELATIVE, BASE);
-    expect(streams[0].uri).toBe('https://cdn.example.com/hls/stream/1080p/index.m3u8');
-    expect(streams[1].uri).toBe('https://cdn.example.com/hls/stream/720p/index.m3u8');
+    expect(streams[0]!.uri).toBe('https://cdn.example.com/hls/stream/1080p/index.m3u8');
+    expect(streams[1]!.uri).toBe('https://cdn.example.com/hls/stream/720p/index.m3u8');
   });
 
   it('returns null codecs when attribute is absent', () => {
     const { streams } = parseMasterPlaylist(MASTER_RELATIVE, BASE);
-    expect(streams[0].codecs).toBeNull();
+    expect(streams[0]!.codecs).toBeNull();
   });
 
   it('selectBestStream returns highest bandwidth', () => {
@@ -119,8 +119,8 @@ describe('parseMediaPlaylist', () => {
   it('parses segment count and durations', () => {
     const pl = parseMediaPlaylist(MEDIA_BASIC, BASE);
     expect(pl.segments).toHaveLength(3);
-    expect(pl.segments[0].durationSec).toBeCloseTo(9.009);
-    expect(pl.segments[2].durationSec).toBeCloseTo(3.003);
+    expect(pl.segments[0]!.durationSec).toBeCloseTo(9.009);
+    expect(pl.segments[2]!.durationSec).toBeCloseTo(3.003);
   });
 
   it('sums total duration', () => {
@@ -145,32 +145,32 @@ describe('parseMediaPlaylist', () => {
 
   it('resolves relative segment URIs', () => {
     const pl = parseMediaPlaylist(MEDIA_BASIC, BASE);
-    expect(pl.segments[0].uri).toBe('https://cdn.example.com/hls/stream/seg-0.ts');
+    expect(pl.segments[0]!.uri).toBe('https://cdn.example.com/hls/stream/seg-0.ts');
   });
 
   it('resolves parent-dir relative URIs', () => {
     const pl = parseMediaPlaylist(MEDIA_RELATIVE, BASE);
-    expect(pl.segments[0].uri).toBe('https://cdn.example.com/hls/segments/seg-0.ts');
+    expect(pl.segments[0]!.uri).toBe('https://cdn.example.com/hls/segments/seg-0.ts');
   });
 
   it('resolves root-relative URIs', () => {
     const pl = parseMediaPlaylist(MEDIA_RELATIVE, BASE);
-    expect(pl.segments[1].uri).toBe('https://cdn.example.com/absolute/seg-1.ts');
+    expect(pl.segments[1]!.uri).toBe('https://cdn.example.com/absolute/seg-1.ts');
   });
 
   it('keeps absolute URIs unchanged', () => {
     const pl = parseMediaPlaylist(MEDIA_RELATIVE, BASE);
-    expect(pl.segments[2].uri).toBe('https://other.cdn.com/seg-2.ts');
+    expect(pl.segments[2]!.uri).toBe('https://other.cdn.com/seg-2.ts');
   });
 
   it('parses byte ranges with explicit offset', () => {
     const pl = parseMediaPlaylist(MEDIA_BYTERANGE, BASE);
-    expect(pl.segments[0].byteRange).toEqual({ offset: 0, length: 500000 });
+    expect(pl.segments[0]!.byteRange).toEqual({ offset: 0, length: 500000 });
   });
 
   it('accumulates byte range offset when not specified', () => {
     const pl = parseMediaPlaylist(MEDIA_BYTERANGE, BASE);
-    expect(pl.segments[1].byteRange).toEqual({ offset: 500000, length: 500000 });
+    expect(pl.segments[1]!.byteRange).toEqual({ offset: 500000, length: 500000 });
   });
 
   it('handles CRLF line endings', () => {
@@ -181,7 +181,7 @@ describe('parseMediaPlaylist', () => {
 
   it('sets byteRange=null when absent', () => {
     const pl = parseMediaPlaylist(MEDIA_BASIC, BASE);
-    expect(pl.segments[0].byteRange).toBeNull();
+    expect(pl.segments[0]!.byteRange).toBeNull();
   });
 });
 

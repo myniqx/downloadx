@@ -1,3 +1,6 @@
+import { sanitizeFilename } from './files.js';
+import { releaseBody, withTimeout } from './request.js';
+import { HttpStatusError } from './retry.js';
 import type { FetchInit, FetchResponse, ProbeResult } from './types.js';
 
 export interface ProbeOptions {
@@ -5,6 +8,8 @@ export interface ProbeOptions {
   url: string;
   headers?: Record<string, string>;
   signal?: AbortSignal;
+  /** Gives up on a request that produced no response for this long. */
+  timeoutMs?: number;
   /** Optional filename override; if given it takes precedence over inference. */
   filenameHint?: string;
 }
@@ -16,12 +21,18 @@ export interface ProbeOptions {
  *   1. Try a HEAD request. Many CDNs respond correctly and it's cheap.
  *   2. If HEAD fails or returns 405/501 or lacks useful headers, fall back to
  *      a `Range: bytes=0-0` GET, which every range-capable server understands.
- *   3. The GET body is intentionally not consumed — we only need the headers.
+ *   3. When HEAD gives a size but no `Accept-Ranges`, the same GET decides
+ *      whether ranges work — many servers support them without saying so.
+ *   4. The GET body is intentionally not consumed — we only need the headers.
  */
 export async function probeUrl(opts: ProbeOptions): Promise<ProbeResult> {
   const headResult = await tryHead(opts);
-  if (headResult && headResult.usable) {
-    return finalize(opts, headResult);
+  if (headResult?.usable === true) {
+    const result = finalize(opts, headResult);
+    if (!headResult.rangesUndeclared || result.isHls || result.totalSize === 0) return result;
+    const ranged = await tryRangeGet(opts).catch(() => null);
+    throwIfAborted(opts);
+    return { ...result, acceptsRanges: ranged?.acceptsRanges ?? false };
   }
 
   const rangeResult = await tryRangeGet(opts);
@@ -33,6 +44,8 @@ interface ProbeRaw {
   finalUrl: string;
   totalSize: number | null;
   acceptsRanges: boolean;
+  /** The response had no `Accept-Ranges` header at all. */
+  rangesUndeclared: boolean;
   etag: string | null;
   lastModified: string | null;
   contentType: string | null;
@@ -42,13 +55,8 @@ interface ProbeRaw {
 
 async function tryHead(opts: ProbeOptions): Promise<ProbeRaw | null> {
   try {
-    const headerInit: Record<string, string> = { ...(opts.headers ?? {}) };
-    const init: FetchInit = {
-      method: 'HEAD',
-      headers: headerInit,
-    };
-    if (opts.signal !== undefined) init.signal = opts.signal;
-    const res = await opts.fetch(opts.url, init);
+    const res = await request(opts, 'HEAD', {});
+    releaseBody(res);
     if (!res.ok) return { ...extract(opts.url, res), usable: false };
     const raw = extract(opts.url, res);
     // HEAD is trusted only if it tells us the size; otherwise fall through to
@@ -56,44 +64,63 @@ async function tryHead(opts: ProbeOptions): Promise<ProbeRaw | null> {
     raw.usable = raw.totalSize !== null;
     return raw;
   } catch {
+    // A pause or cancel must not fall through to the GET.
+    throwIfAborted(opts);
     return null;
   }
 }
 
+function throwIfAborted(opts: ProbeOptions): void {
+  opts.signal?.throwIfAborted();
+}
+
+function request(
+  opts: ProbeOptions,
+  method: string,
+  extra: Record<string, string>,
+): Promise<FetchResponse> {
+  // Compressed responses have a size and offsets we can't use.
+  const headers = { 'Accept-Encoding': 'identity', ...opts.headers, ...extra };
+  return withTimeout(
+    (signal) => {
+      const init: FetchInit = { method, headers, signal };
+      return opts.fetch(opts.url, init);
+    },
+    { signal: opts.signal, timeoutMs: opts.timeoutMs, onLate: releaseBody },
+  );
+}
+
 async function tryRangeGet(opts: ProbeOptions): Promise<ProbeRaw> {
-  const headerInit: Record<string, string> = {
-    ...(opts.headers ?? {}),
-    Range: 'bytes=0-0',
-  };
-  const init: FetchInit = { method: 'GET', headers: headerInit };
-  if (opts.signal !== undefined) init.signal = opts.signal;
-  const res = await opts.fetch(opts.url, init);
-  // Drain body so connection can be reused — if the runtime returns a stream
-  // we cancel it to avoid buffering the whole payload.
-  if (res.body && typeof res.body.cancel === 'function') {
-    await res.body.cancel().catch(() => undefined);
-  }
+  const res = await request(opts, 'GET', { Range: 'bytes=0-0' });
+  // Only the headers matter; don't let the body buffer.
+  releaseBody(res);
   // Probe must refuse to produce a result for failed responses. 416 is a
   // special case: the server rejected our range but the resource itself is
   // reachable, so treat it as "no range support" rather than a hard failure.
   if (!res.ok && res.status !== 206 && res.status !== 416) {
-    throw new Error(
-      `probe: HTTP ${res.status} ${'statusText' in res ? (res as { statusText: string }).statusText : ''}`,
-    );
+    throw HttpStatusError.from(res, `probe: HTTP ${res.status} ${res.statusText}`);
   }
   const raw = extract(opts.url, res);
-  raw.acceptsRanges = raw.acceptsRanges || res.status === 206;
+  // The answer to an actual Range request beats whatever the header claims.
+  raw.acceptsRanges = res.status === 206 && !isEncoded(res);
+  // The body of a 416 is an error page; only `Content-Range: bytes */N` tells the size.
+  if (res.status === 416) {
+    raw.totalSize = parseContentRangeTotal(res.headers.get('content-range') ?? '');
+  }
   raw.usable = true;
   return raw;
 }
 
-function extract(
-  url: string,
-  res: { status: number; headers: { get(n: string): string | null }; url?: string },
-): ProbeRaw {
+function isEncoded(res: FetchResponse): boolean {
+  const encoding = res.headers.get('content-encoding');
+  return encoding !== null && encoding.toLowerCase() !== 'identity';
+}
+
+function extract(url: string, res: FetchResponse): ProbeRaw {
+  const encoded = isEncoded(res);
   const contentLength = parseIntHeader(res.headers.get('content-length'));
   const contentRange = res.headers.get('content-range');
-  const totalSize = contentRange ? parseContentRangeTotal(contentRange) : contentLength;
+  const size = contentRange === null ? contentLength : parseContentRangeTotal(contentRange);
   const acceptRanges = res.headers.get('accept-ranges');
   const acceptsRanges = acceptRanges !== null && acceptRanges.toLowerCase().includes('bytes');
 
@@ -102,8 +129,10 @@ function extract(
     // Post-redirect URL when the fetch implementation exposes it — chunk
     // requests then skip the redirect chain entirely.
     finalUrl: typeof res.url === 'string' && res.url.length > 0 ? res.url : url,
-    totalSize,
-    acceptsRanges,
+    // `fetch` decodes the body, so an encoded response has no usable size.
+    totalSize: encoded ? null : size,
+    acceptsRanges: acceptsRanges && !encoded,
+    rangesUndeclared: acceptRanges === null,
     etag: res.headers.get('etag'),
     lastModified: res.headers.get('last-modified'),
     contentType: res.headers.get('content-type'),
@@ -154,22 +183,25 @@ function parseContentRangeTotal(value: string): number | null {
   return Number.isFinite(n) && n >= 0 ? n : null;
 }
 
-/** Extracts filename from `Content-Disposition`, honouring RFC 5987 `filename*`. */
+/**
+ * Extracts filename from `Content-Disposition`, honouring RFC 5987 `filename*`.
+ * The result is a plain name: path components sent by the server are dropped.
+ */
 export function filenameFromDisposition(value: string | null): string | null {
   if (value === null) return null;
   // RFC 5987: filename*=UTF-8''encoded — takes precedence.
   const star = /filename\*\s*=\s*(?:UTF-8|utf-8)''([^;]+)/i.exec(value);
   if (star?.[1]) {
     try {
-      return decodeURIComponent(star[1].trim());
+      const decoded = sanitizeFilename(decodeURIComponent(star[1].trim()));
+      if (decoded !== null) return decoded;
     } catch {
       /* fall through */
     }
   }
   const plain = /filename\s*=\s*("([^"]+)"|([^;]+))/i.exec(value);
   const picked = plain?.[2] ?? plain?.[3];
-  if (picked === undefined) return null;
-  return picked.trim();
+  return picked === undefined ? null : sanitizeFilename(picked);
 }
 
 /** Last path segment of the URL, URL-decoded. Returns null if not derivable. */
@@ -179,7 +211,7 @@ export function filenameFromUrl(url: string): string | null {
     const segments = parsed.pathname.split('/').filter((s) => s.length > 0);
     const last = segments[segments.length - 1];
     if (last === undefined) return null;
-    return decodeURIComponent(last);
+    return sanitizeFilename(decodeURIComponent(last));
   } catch {
     return null;
   }

@@ -1,229 +1,373 @@
-"use strict";
+import { language, setLanguage, t } from './i18n.js';
+import { categoryOf, countCategories, fold, matcher } from './list.js';
+import { cleanTitle, nameFromUrl } from './media.js';
+import { changeRules, isPaused, loadRules, pauseFor, setSite } from './rules.js';
 
-const STATES = ['state-scanning', 'state-empty', 'state-list', 'state-error', 'state-offline'];
+const $ = (id) => document.getElementById(id);
+const footer = document.querySelector('footer');
 
-function show(id) {
-  STATES.forEach(s => document.getElementById(s).classList.toggle('hidden', s !== id));
+// Shorter lists are quicker to read than to search.
+const MANY = 6;
+
+const request = (name, data = {}) =>
+  chrome.runtime.sendMessage({ request: name, ...data });
+
+/**
+ * @type {Map<string, {
+ *   item: object, row: HTMLElement, category: string, text: string,
+ *   error?: string, shown?: string
+ * }>}
+ */
+const rows = new Map();
+/** The same for downloads that don't come from this page. */
+const others = new Map();
+let downloads = new Map(); // url → download in the app
+const selected = new Set(); // urls
+let options = { takeOver: true, language: null };
+let site = null;
+
+const RUNNING = new Set(['queued', 'connecting', 'downloading']);
+// What the button offers in the other states.
+const RESUME = { idle: 'start', paused: 'resume', failed: 'tryAgain', cancelled: 'startAgain' };
+
+/** Fills in the texts that are always the same. */
+function translate(root) {
+  for (const el of root.querySelectorAll('[data-t]')) el.textContent = t(el.dataset.t);
+  for (const el of root.querySelectorAll('[data-t-title]')) el.title = t(el.dataset.tTitle);
+  for (const el of root.querySelectorAll('[data-t-label]')) el.ariaLabel = t(el.dataset.tLabel);
+  for (const el of root.querySelectorAll('[data-t-placeholder]')) {
+    el.placeholder = t(el.dataset.tPlaceholder);
+  }
 }
+
+function applyOptions(changed) {
+  options = changed;
+  setLanguage(options.language);
+  document.documentElement.lang = language();
+  translate(document);
+  translate($('item').content);
+}
+
+const formatNumber = (value, digits) =>
+  value.toLocaleString(language(), { minimumFractionDigits: digits, maximumFractionDigits: digits });
 
 function formatSize(bytes) {
-  if (!bytes) return '';
-  if (bytes < 1024) return bytes + ' B';
-  if (bytes < 1024 ** 2) return (bytes / 1024).toFixed(1) + ' KB';
-  if (bytes < 1024 ** 3) return (bytes / 1024 ** 2).toFixed(1) + ' MB';
-  return (bytes / 1024 ** 3).toFixed(2) + ' GB';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let unit = 0;
+  for (; bytes >= 1024 && unit < units.length - 1; unit++) bytes /= 1024;
+  return `${formatNumber(bytes, unit === 0 ? 0 : 1)} ${units[unit]}`;
 }
 
-// ---- Offline state ----------------------------------------------------------
-
-const RETRY_INTERVAL_MS = 5000;
-let retryTimer = null;
-let retryRemaining = 0;
-
-function showOffline() {
-  updateConnBadge(false);
-  show('state-offline');
-  startRetryCountdown();
+function hostOf(url) {
+  return new URL(url).host;
 }
 
-function startRetryCountdown() {
-  clearInterval(retryTimer);
-  retryRemaining = Math.round(RETRY_INTERVAL_MS / 1000);
-  updateCountdown();
-  retryTimer = setInterval(() => {
-    retryRemaining--;
-    updateCountdown();
-    if (retryRemaining <= 0) {
-      clearInterval(retryTimer);
-      checkConnection();
-    }
-  }, 1000);
+function describe(item) {
+  return [
+    item.isHls ? t('stream') : null,
+    item.size ? formatSize(item.size) : null,
+    item.label && item.label !== nameFromUrl(item.url) ? item.label : null,
+    hostOf(item.url),
+  ]
+    .filter(Boolean)
+    .join(' · ');
 }
 
-function updateCountdown() {
-  const el = document.getElementById('retry-countdown');
-  if (el) el.textContent = retryRemaining > 0 ? `Retrying in ${retryRemaining}s…` : '';
+// ---- Rows -------------------------------------------------------------------
+
+// Names come from web pages, so they are only ever set as text.
+function createEntry(item) {
+  const row = $('item').content.cloneNode(true).querySelector('li');
+  const name =
+    (item.isHls ? cleanTitle(item.pageTitle) : null) ??
+    item.serverName ?? nameFromUrl(item.url) ?? item.url;
+  const entry = {
+    item,
+    row,
+    category: categoryOf(item),
+    text: fold([name, item.label ?? '', item.url].join(' ')),
+  };
+  row.querySelector('.name').textContent = name;
+  row.title = item.url;
+  /** Asks the app, which answers only if something goes wrong. */
+  const control = (what) => {
+    entry.error = undefined;
+    updateRow(entry);
+    void request(what, { id: downloads.get(item.url).id });
+  };
+  row.querySelector('.add').onclick = () => {
+    const download = downloads.get(item.url);
+    if (!download) return add([item.url], false);
+    control(RUNNING.has(download.state) ? 'pause' : 'resume');
+  };
+  row.querySelector('.window').onclick = () => add([item.url], true);
+  row.querySelector('.open').onclick = () => control('open');
+  row.querySelector('.reveal').onclick = () => control('reveal');
+  const pick = row.querySelector('.pick');
+  pick.ariaLabel = t('select', { name });
+  pick.onchange = () => {
+    if (pick.checked) selected.add(item.url);
+    else selected.delete(item.url);
+    updateFooter();
+  };
+  return entry;
 }
 
-document.getElementById('btn-retry').addEventListener('click', () => {
-  clearInterval(retryTimer);
-  updateCountdown();
-  checkConnection();
-});
-
-// ---- Connection check -------------------------------------------------------
-
-function updateConnBadge(connected) {
-  const badge = document.getElementById('conn-badge');
-  badge.title = connected ? 'dlx is running' : 'dlx is not running';
-  badge.classList.toggle('connected', connected);
-}
-
-function checkConnection() {
-  chrome.runtime.sendMessage({ action: 'get-status' }, (res) => {
-    if (res?.connected) {
-      updateConnBadge(true);
-      loadItems();
-    } else {
-      showOffline();
-    }
-  });
-}
-
-// ---- Progress updates -------------------------------------------------------
-
-chrome.runtime.onMessage.addListener((msg) => {
-  if (msg.action === 'ws-status') {
-    if (msg.connected) {
-      clearInterval(retryTimer);
-      updateConnBadge(true);
-      loadItems();
-    } else {
-      showOffline();
-    }
+function updateRow(entry) {
+  const { item, row, error } = entry;
+  const download = downloads.get(item.url);
+  // Most rows are the same as before when progress comes in.
+  const shown = JSON.stringify([error, download, language()]);
+  if (entry.shown === shown) return;
+  entry.shown = shown;
+  const done = download?.state === 'completed';
+  const canOpen = done && !!download.canOpen;
+  const detail = row.querySelector('.detail');
+  const bar = row.querySelector('progress');
+  const button = row.querySelector('.add');
+  row.classList.toggle('failed', !!error || download?.state === 'failed');
+  row.classList.toggle('done', done && !error);
+  button.hidden = done;
+  button.classList.toggle('primary', !download);
+  button.textContent = t(
+    !download ? 'download' : RUNNING.has(download.state) ? 'pause' : (RESUME[download.state] ?? 'resume'),
+  );
+  row.querySelector('.window').hidden = !!download;
+  row.querySelector('.open').hidden = row.querySelector('.reveal').hidden = !canOpen;
+  row.querySelector('.pick').disabled = !!download;
+  bar.hidden = !download || done;
+  if (download?.percent != null) bar.value = download.percent;
+  else bar.removeAttribute('value');
+  if (error) {
+    detail.textContent = error;
+  } else if (download) {
+    const size = download.totalBytes ?? item.size;
+    detail.textContent = [
+      t(download.state),
+      download.percent != null && !done ? `${formatNumber(download.percent, 1)}%` : null,
+      size ? formatSize(size) : null,
+      download.speed ? `${formatSize(download.speed)}/s` : null,
+    ]
+      .filter(Boolean)
+      .join(' · ');
+  } else {
+    detail.textContent = describe(item);
   }
-  if (msg.action === 'progress') {
-    updateProgressInList(msg.downloads);
+}
+
+/** Lists what is under way in the app but wasn't found on this page. */
+function updateOthers() {
+  for (const [url, { row }] of others) {
+    if (downloads.has(url) && !rows.has(url)) continue;
+    row.remove();
+    others.delete(url);
   }
-});
-
-function updateProgressInList(downloads) {
-  if (!downloads) return;
-  downloads.forEach(({ id, state, percent, speed }) => {
-    const el = document.querySelector(`[data-id="${id}"]`);
-    if (!el) return;
-    const meta = el.querySelector('.link-meta');
-    if (meta) {
-      const pct = percent != null ? `${percent.toFixed(1)}%` : '';
-      const spd = speed > 0 ? formatSpeed(speed) : '';
-      meta.textContent = [pct, spd, state].filter(Boolean).join('  ·  ');
-    }
-  });
+  for (const { url, filename, state } of [...downloads.values()].reverse()) {
+    if (rows.has(url) || others.has(url)) continue;
+    if (state !== 'paused' && !RUNNING.has(state)) continue;
+    const entry = createEntry({ url, serverName: filename });
+    others.set(url, entry);
+    $('others').append(entry.row);
+  }
+  $('others-title').hidden = $('others').hidden = !others.size;
+  others.forEach(updateRow);
 }
 
-function formatSpeed(bps) {
-  if (bps < 1024) return bps.toFixed(0) + ' B/s';
-  if (bps < 1024 ** 2) return (bps / 1024).toFixed(1) + ' KB/s';
-  return (bps / 1024 ** 2).toFixed(1) + ' MB/s';
+// ---- Searching and selecting ------------------------------------------------
+
+const isNew = (url) => !downloads.has(url);
+const visible = () => [...rows].filter(([, { row }]) => !row.hidden).map(([url]) => url);
+
+function updateTypes() {
+  const counts = countCategories(rows.values());
+  const choice = (value, text) => Object.assign(document.createElement('option'), { value, text });
+  const before = $('type').value;
+  $('type').replaceChildren(
+    choice('', t('allTypes', { count: rows.size })),
+    ...counts.map(([type, count]) => choice(type, t('typeCount', { type: t(type), count }))),
+  );
+  $('type').value = counts.some(([type]) => type === before) ? before : '';
+  $('type').hidden = counts.length < 2;
 }
 
-// ---- Filename resolution ----------------------------------------------------
-
-const GENERIC_NAMES = /^(master|index|playlist|stream|video|audio|media|hls)(\.\w+)?$/i;
-
-function _cleanPageTitle(title) {
-  if (!title) return null;
-  const cleaned = title.split(/\s[\|\-–—]\s/).shift().trim();
-  return cleaned || title;
+function filter() {
+  const many = rows.size >= MANY;
+  const matches = many ? matcher($('search').value, $('type').value) : () => true;
+  for (const entry of rows.values()) entry.row.hidden = !matches(entry);
+  if (rows.size) setText($('message'), visible().length ? '' : t('noMatch'));
+  updateFooter();
 }
 
-function _resolveFilename(filename, pageTitle) {
-  const name = filename ? filename.split('?')[0].split('/').pop() : null;
-  if (!name || GENERIC_NAMES.test(name)) return _cleanPageTitle(pageTitle) || null;
-  return name;
-}
-
-// ---- Send -------------------------------------------------------------------
-
-function _buildPayload(item, openDialog) {
+/** The addresses the button in the footer downloads, and its name. */
+function wanted() {
+  for (const url of selected) if (!rows.has(url) || !isNew(url)) selected.delete(url);
+  if (selected.size) return { urls: [...selected], key: 'downloadSelected' };
+  const shown = visible();
   return {
-    action: 'add-url',
-    url: item.url,
-    openDialog,
-    options: {
-      filename: _resolveFilename(item.filename, item.pageTitle) ?? undefined,
-      description: item.pageTitle ? _cleanPageTitle(item.pageTitle) : undefined,
-      headers: item.requestHeaders ?? undefined,
-      metadata: {
-        ...(item.mime ? { mime: item.mime } : {}),
-        ...(item.size != null ? { size: String(item.size) } : {}),
-        fromExtension: 'true',
-      },
-    },
+    urls: shown.filter(isNew),
+    key: shown.length < rows.size ? 'downloadShown' : 'downloadAll',
   };
 }
 
-function sendUrl(item, btn) {
-  btn.disabled = true;
-  chrome.runtime.sendMessage(_buildPayload(item, false), (res) => {
-    if (res?.ok) {
-      btn.textContent = '✓';
-      btn.classList.add('sent');
-    } else {
-      btn.disabled = false;
-      btn.textContent = '✗';
-    }
-  });
+function updateFooter() {
+  const { urls, key } = wanted();
+  $('add-all').disabled = !urls.length;
+  $('add-all').textContent = t(key, { count: urls.length });
+  const choices = visible().filter(isNew);
+  const count = choices.filter((url) => selected.has(url)).length;
+  $('select-all').disabled = !choices.length;
+  $('select-all').checked = count > 0 && count === choices.length;
+  $('select-all').indeterminate = count > 0 && count < choices.length;
+  for (const [url, { row }] of rows) row.querySelector('.pick').checked = selected.has(url);
 }
 
-// ---- Render -----------------------------------------------------------------
+$('search').oninput = $('type').onchange = filter;
+$('select-all').onchange = () => {
+  for (const url of visible().filter(isNew)) {
+    if ($('select-all').checked) selected.add(url);
+    else selected.delete(url);
+  }
+  updateFooter();
+};
+$('add-all').onclick = () => add(wanted().urls, false);
 
-function renderItems(items) {
-  if (items.length === 0) { show('state-empty'); return; }
+// ---- Taking over downloads --------------------------------------------------
 
-  const list = document.getElementById('link-list');
-  list.innerHTML = '';
+let pauseEnd = null;
 
-  items.forEach((item) => {
-    const { url, filename, pageTitle, size, source, isHls } = item;
-    const li = document.createElement('li');
-    li.className = 'link-item';
-    li.dataset.id = url;
-
-    const displayName = pageTitle || filename;
-    const hlsTag = isHls ? '<span class="tag-hls">HLS</span>' : '';
-    const meta = [isHls ? null : (source === 'dynamic' ? '● live' : '○ static'), formatSize(size)]
-      .filter(Boolean).join('  ·  ');
-
-    li.innerHTML = `
-      <div class="link-info">
-        <div class="link-name" title="${displayName}">${displayName}</div>
-        <div class="link-meta">${hlsTag}${meta}</div>
-        <div class="link-url" title="${url}">${url}</div>
-      </div>
-      <button class="btn-send">Send</button>
-    `;
-    li._dlxItem = item;
-    li.querySelector('.btn-send').addEventListener('click', (e) =>
-      sendUrl(item, e.currentTarget)
-    );
-    list.appendChild(li);
-  });
-
-  document.getElementById('btn-all').addEventListener('click', (e) => {
-    e.currentTarget.disabled = true;
-    list.querySelectorAll('.btn-send:not(.sent):not(:disabled)').forEach(btn => {
-      const li = btn.closest('.link-item');
-      sendUrl(li._dlxItem, btn);
-    });
-  });
-
-  document.getElementById('btn-clear').addEventListener('click', () => {
-    chrome.runtime.sendMessage({ action: 'clear-captured' }, () => {
-      list.innerHTML = '';
-      show('state-empty');
-    });
-  });
-
-  show('state-list');
+async function updateTakeOver() {
+  const rules = await loadRules();
+  const paused = isPaused(rules);
+  const { until } = rules.pause ?? {};
+  const active = options.takeOver && !paused;
+  $('site-line').hidden = !active || !site;
+  $('site').checked = !rules.sites.includes(site);
+  $('site-text').textContent = t('takeOverSite', { site });
+  $('pause').hidden = !active;
+  if (!active) showPauseChoices(false);
+  $('end-pause').hidden = !options.takeOver || !paused;
+  const time = until
+    ? new Date(until).toLocaleTimeString(language(), { timeStyle: 'short' })
+    : null;
+  setText(
+    $('take-over-note'),
+    !options.takeOver
+      ? t('takeOverOff')
+      : !paused ? '' : time ? t('pausedUntil', { time }) : t('pausedOpen'),
+  );
+  clearTimeout(pauseEnd);
+  if (paused && until) pauseEnd = setTimeout(updateTakeOver, until - Date.now());
 }
 
-function loadItems() {
-  show('state-scanning');
-  chrome.runtime.sendMessage({ action: 'get-captured' }, (res) => {
-    const dynamic = (res?.items ?? []).map(i => ({ ...i, source: 'dynamic' }));
-
-    chrome.runtime.sendMessage({ action: 'scan-tab' }, (res2) => {
-      const seen = new Set(dynamic.map(i => i.url));
-      const staticLinks = (res2?.links ?? [])
-        .filter(l => !seen.has(l.url))
-        .map(l => ({ ...l, source: 'static' }));
-
-      renderItems([...dynamic, ...staticLinks]);
-    });
-  });
+function showPauseChoices(open) {
+  $('pause-choices').hidden = !open;
+  $('pause').ariaExpanded = String(open);
 }
 
-// ---- Boot -------------------------------------------------------------------
+async function setPause(pause) {
+  await changeRules(() => ({ pause }));
+  await updateTakeOver();
+  // The button that was pressed is gone.
+  $(pause ? 'end-pause' : 'pause').focus();
+}
 
-checkConnection();
+$('site').onchange = () => setSite(site, $('site').checked);
+$('pause').onclick = () => showPauseChoices($('pause-choices').hidden);
+$('pause-hour').onclick = () => setPause(pauseFor(1));
+$('pause-open').onclick = () => setPause(pauseFor(null));
+$('end-pause').onclick = () => setPause(null);
+
+// ---- Everything together ----------------------------------------------------
+
+function setText(element, text) {
+  element.hidden = !text;
+  element.textContent = text;
+}
+
+function render() {
+  updateOthers();
+  rows.forEach(updateRow);
+  updateFooter();
+}
+
+/** In turn: the app keeps them in the order they arrive. */
+async function add(urls, openDialog) {
+  for (const url of urls) {
+    const entry = rows.get(url);
+    if (!entry) continue; // cleared meanwhile
+    entry.error = undefined;
+    const { error } = await request('add', { item: entry.item, openDialog });
+    entry.error = error ?? undefined;
+    selected.delete(url);
+    updateRow(entry);
+  }
+  render();
+}
+
+function setDownloads(list) {
+  // Newest first; of the same address the newest counts.
+  downloads = new Map(list.toReversed().map((d) => [d.url, d]));
+  render();
+}
+
+async function load() {
+  const state = await request('state');
+  applyOptions(state.options);
+  site = state.site;
+  const { connected } = state;
+  $('show').hidden = $('take-over').hidden = !connected;
+  $('start').hidden = connected;
+  if (!connected) {
+    for (const id of ['tools', 'items', 'others-title', 'others']) $(id).hidden = true;
+    footer.hidden = true;
+    return setText($('message'), t('notRunning'));
+  }
+  await updateTakeOver();
+  rows.clear();
+  others.clear();
+  $('others').replaceChildren();
+  for (const item of state.items) rows.set(item.url, createEntry(item));
+  $('items').replaceChildren(...[...rows.values()].map(({ row }) => row));
+  const many = rows.size >= MANY;
+  $('tools').hidden = $('select-line').hidden = !many;
+  $('items').classList.toggle('selectable', many);
+  $('items').hidden = footer.hidden = !rows.size;
+  setText($('message'), rows.size ? '' : t('nothingFound'));
+  updateTypes();
+  filter();
+  setDownloads(state.downloads);
+}
+
+$('clear').onclick = async () => {
+  await request('clear');
+  await load();
+};
+$('show').onclick = async () => {
+  await request('show');
+  window.close();
+};
+$('start-app').onclick = () => request('start');
+
+chrome.runtime.onMessage.addListener((message) => {
+  switch (message.event) {
+    case 'progress':
+      return setDownloads(message.downloads);
+    case 'connection':
+    case 'options':
+      return void load();
+    case 'error':
+      for (const entry of [...rows.values(), ...others.values()]) {
+        if (downloads.get(entry.item.url)?.id !== message.id) continue;
+        entry.error = message.error;
+        updateRow(entry);
+      }
+  }
+});
+
+chrome.storage.local.get('options').then(({ options: stored }) => {
+  applyOptions({ ...options, ...stored });
+  if ($('items').hidden && $('start').hidden) setText($('message'), t('looking'));
+  void load();
+  // Also keeps the worker trying to reach the app while this is open.
+  setInterval(() => $('show').hidden && void load(), 2000);
+});

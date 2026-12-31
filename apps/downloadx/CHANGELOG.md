@@ -1,7 +1,34 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 (unreleased)
 
+- **Existing files are no longer overwritten.** A taken name becomes
+  `name (1).ext`; `filename` reports the final name.
+- **Credentials stay with their host.** `Authorization`, `Cookie` and
+  `Proxy-Authorization` are not sent to other hosts after a redirect or from a
+  playlist (subdomains keep them), and header values are redacted in logs.
+- **Encrypted HLS streams fail with a clear error** instead of saving
+  ciphertext. Init sections (`#EXT-X-MAP`) and `#EXT-X-BYTERANGE` now work, and
+  playlist requests use the configured headers, timeout and retries.
+- File integrity: short bodies are detected, resuming verifies the resource and
+  the part file on every start, partial HLS segments are downloaded again, weak
+  ETags are not used in `If-Range`, and compressed responses are handled.
+- Expired redirect links are refreshed in the middle of a transfer.
+- Retries: `Retry-After` is respected, progress restores the retry budget, and
+  probes are retried and time out like chunks.
+- Pausing, cancelling and clearing take effect at any stage, a `start()` during a
+  pause is no longer lost, and `maxParallel` also counts downloads started
+  directly.
+- All per-download options (`chunkMode`, `targetChunkCount`, `maxRetries`,
+  `retryDelay`, `retryBackoff`) now take effect and survive a restart. Setters
+  save immediately and never modify the caller's objects.
+- Finished files can be moved across devices; provide `copyFile` to do so
+  without loading them into memory.
+- New live setters on `DownloadX` and `Download`: `setChunkMode`, `setMaxRetries`,
+  `setRetryDelay`, `setRetryBackoff`; and `DownloadX.setRequestTimeout`.
+- New: `isRunning`, `isStopping`, `whenIdle()`, `persist()` on `Download`, and the
+  errors `ContentEncodedError` and `IncompleteBodyError`.
+- Tooling: TypeScript 7, Vitest 5, tsdown, and oxlint instead of ESLint.
 - **HLS unified into the chunk pipeline.** Each HLS segment is now downloaded as
   an `isSegment` `Chunk` through the normal `driveChunks` path (parallelism
   capped at `targetChunkCount`), then concatenated. HLS downloads now get speed

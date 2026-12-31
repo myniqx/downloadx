@@ -1,53 +1,81 @@
-/// Human-readable formatting shared across the UI.
+/// Sizes and durations as text and back. Units are powers of 1024 both ways,
+/// like in the CLI, so what is shown can be typed in again.
 library;
 
-String formatBytes(num n) {
-  final b = n.toDouble();
-  if (b >= 1e9) return '${(b / 1e9).toStringAsFixed(2)} GB';
-  if (b >= 1e6) return '${(b / 1e6).toStringAsFixed(1)} MB';
-  if (b >= 1e3) return '${(b / 1e3).toStringAsFixed(1)} KB';
-  return '${b.round()} B';
+import '../l10n/l10n.dart';
+
+String formatBytes(num bytes) {
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  var value = bytes.toDouble();
+  var unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit++;
+  }
+  final digits = unit == 0 ? 0 : (unit >= 3 ? 2 : 1);
+  return '${value.toStringAsFixed(digits)} ${units[unit]}';
 }
 
 String formatSpeed(num bytesPerSec) => '${formatBytes(bytesPerSec)}/s';
 
 String formatDuration(int ms) {
-  if (ms <= 0) return '0s';
   final secs = (ms / 1000).round();
-  if (secs < 60) return '${secs}s';
+  if (secs < 60) return tr('{s}s', {'s': secs});
   final mins = secs ~/ 60;
-  if (mins < 60) return '${mins}m ${secs % 60}s';
+  if (mins < 60) return tr('{m}m {s}s', {'m': mins, 's': secs % 60});
   final hours = mins ~/ 60;
-  if (hours < 24) return '${hours}h ${mins % 60}m';
-  return '${hours ~/ 24}d ${hours % 24}h';
+  if (hours < 24) return tr('{h}h {m}m', {'h': hours, 'm': mins % 60});
+  return tr('{d}d {h}h', {'d': hours ~/ 24, 'h': hours % 24});
 }
 
-String formatPercent(double? percent) =>
-    percent == null ? '—' : '${percent.toStringAsFixed(1)}%';
+/// Rounds down: 100% means done.
+String formatPercent(double? fraction) => switch (fraction) {
+  null => '—',
+  >= 1 => '100%',
+  _ => '${((fraction * 1000).floor() / 10).toStringAsFixed(1)}%',
+};
 
-/// Format bytes/sec back into a compact string suitable for the speed-limit field.
-String formatSpeedLimit(int bytesPerSec) {
-  if (bytesPerSec == 0) return '0';
-  if (bytesPerSec % (1024 * 1024 * 1024) == 0) return '${bytesPerSec ~/ (1024 * 1024 * 1024)}G';
-  if (bytesPerSec % (1024 * 1024) == 0) return '${bytesPerSec ~/ (1024 * 1024)}M';
-  if (bytesPerSec % 1024 == 0) return '${bytesPerSec ~/ 1024}k';
-  return '$bytesPerSec';
+/// A size for an input field: exact, with the largest unit that fits.
+String editBytes(int bytes) {
+  const units = [('GB', 1 << 30), ('MB', 1 << 20), ('KB', 1 << 10)];
+  for (final (name, size) in units) {
+    final value = bytes / size;
+    if (value >= 1 && (value * 100).roundToDouble() == value * 100) {
+      return '${_plain(value)} $name';
+    }
+  }
+  return '$bytes B';
 }
 
-/// Parse a speed-limit string like "2", "2M", "500k", "1.5g" into bytes/sec.
-/// Returns null on empty, 0 for an explicit 0 (= unlimited).
-int? parseSpeedLimit(String raw) {
-  final s = raw.trim().toLowerCase();
-  if (s.isEmpty) return null;
-  final m = RegExp(r'^(\d+(?:\.\d+)?)\s*([kmg]?)b?(?:/s)?$').firstMatch(s);
+/// "2 MB", "500k", "1.5g" or plain bytes; null when it isn't a size.
+int? parseBytes(String text) {
+  final m = RegExp(r'^(\d+(?:[.,]\d+)?)\s*([kmgt]?)i?b?(?:/s)?$')
+      .firstMatch(text.trim().toLowerCase());
   if (m == null) return null;
-  final value = double.parse(m.group(1)!);
-  final unit = m.group(2);
-  final mult = switch (unit) {
-    'k' => 1024,
-    'm' => 1024 * 1024,
-    'g' => 1024 * 1024 * 1024,
-    _ => 1,
+  const factors = {
+    '': 1,
+    'k': 1 << 10,
+    'm': 1 << 20,
+    'g': 1 << 30,
+    't': 1 << 40,
   };
-  return (value * mult).round();
+  final value = double.parse(m[1]!.replaceAll(',', '.'));
+  return (value * factors[m[2]]!).round();
 }
+
+String editDuration(int ms) =>
+    ms % 1000 == 0 && ms > 0 ? '${ms ~/ 1000} s' : '$ms ms';
+
+/// "30 s", "500ms", "2m"; a plain number means seconds. Null when it isn't one.
+int? parseDuration(String text) {
+  final m = RegExp(r'^(\d+(?:[.,]\d+)?)\s*(ms|s|m|h)?$')
+      .firstMatch(text.trim().toLowerCase());
+  if (m == null) return null;
+  const factors = {'ms': 1, 's': 1000, 'm': 60000, 'h': 3600000};
+  return (double.parse(m[1]!.replaceAll(',', '.')) * factors[m[2] ?? 's']!)
+      .round();
+}
+
+String _plain(double value) => value == value.roundToDouble()
+    ? value.toInt().toString()
+    : value.toStringAsFixed(2).replaceFirst(RegExp(r'0+$'), '');

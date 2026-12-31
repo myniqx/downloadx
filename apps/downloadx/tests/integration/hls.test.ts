@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 
+import { UNKNOWN_SIZE_LENGTH } from '../../src/constants.js';
 import { Download } from '../../src/download.js';
+import { createEmptyMeta } from '../../src/meta.js';
 import type { DlxContext, DownloadOptions } from '../../src/types.js';
 import { makeHarness } from '../helpers/config.js';
 
@@ -43,7 +45,7 @@ function makeCtx(
   return {
     ...harness.global,
     async addUrl(url: string, options?: DownloadOptions) {
-      addedUrls?.push({ url, options });
+      addedUrls?.push({ url, ...(options === undefined ? {} : { options }) });
       return undefined;
     },
   };
@@ -173,7 +175,7 @@ https://cdn.example.com/seg-000005.ts
     let maxLive = 0;
     const original = harness.fetch.fetch;
     harness.io.fetch = async (url, init) => {
-      if (url.includes('seg-')) {
+      if (String(url).includes('seg-')) {
         live++;
         maxLive = Math.max(maxLive, live);
         // Yield so concurrent segment requests overlap.
@@ -198,11 +200,27 @@ https://cdn.example.com/seg-000005.ts
     routeMedia(harness, 'https://example.com/media.m3u8');
     routeSegments(harness, 3);
 
-    // Pre-place segment 0 as if a previous run downloaded it.
+    // Restore the state a previous run left behind after finishing segment 0.
+    const segPath = (i: number): string => `/cache/h7-hls/seg-00000${i}.ts`;
     await harness.io.mkdir('/cache/h7-hls');
-    await harness.io.writeFile('/cache/h7-hls/seg-000000.ts', SEG_BODY);
+    await harness.io.writeFile(segPath(0), SEG_BODY);
+    const url = 'https://example.com/media.m3u8';
+    const meta = createEmptyMeta({ id: 'h7', url });
+    meta.isHls = true;
+    meta.chunks = [0, 1, 2].map((i) => ({
+      id: `h7-c${i}`,
+      offset: 0,
+      length: i === 0 ? SEG_BODY.length : UNKNOWN_SIZE_LENGTH,
+      downloadedBytes: i === 0 ? SEG_BODY.length : 0,
+      status: i === 0 ? 'completed' : 'pending',
+      quality: 'good',
+      retries: 0,
+      isSegment: true,
+      targetFilePath: segPath(i),
+      uri: `https://cdn.example.com/seg-00000${i + 1}.ts`,
+    }));
 
-    const dl = new Download('h7', 'https://example.com/media.m3u8', {}, makeCtx(harness));
+    const dl = Download.fromMeta(meta, makeCtx(harness));
     await dl.start();
 
     expect(dl.state).toBe('completed');

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'chunk.dart';
@@ -7,19 +8,33 @@ import 'chunk_scheduler.dart';
 import 'config.dart';
 import 'constants.dart';
 import 'events.dart';
+import 'files.dart';
 import 'hls/session.dart';
 import 'io.dart';
 import 'key2log.dart';
 import 'meta.dart';
 import 'probe.dart';
+import 'request.dart';
+import 'retry.dart';
 import 'speed_tracker.dart';
 import 'throttle.dart';
 import 'types.dart';
 
+/// What a run already tried in order to recover from failed chunks.
+class _RecoveryState {
+  bool rangeFallbackDone = false;
+  bool resourceRestartDone = false;
+
+  /// Bytes on disk at the last link refresh; -1 before the first one.
+  int refreshedAt = -1;
+}
+
 /// Orchestrates the probe → meta → chunk lifecycle for a single download.
 class Download implements GlobalConfig {
   final String id;
-  final String url;
+
+  /// Where the file comes from; see [setUrl].
+  String get url => _meta.url;
   final EventEmitter emitter = EventEmitter();
   final DownloadOptions options;
   final DlxContext _context;
@@ -36,8 +51,24 @@ class Download implements GlobalConfig {
   bool _cancelRequested = false;
   Timer? _progressTimer;
   int _startedAt = 0;
+
+  /// When the last run ended; null while one is transferring.
+  int? _endedAt;
   int _chunkSeq = 0;
-  bool _rangeFallbackDone = false;
+
+  /// Aborts requests of the current run that don't belong to a chunk.
+  CancelToken? _runAbort;
+
+  /// A start() that arrived while the previous run was still winding down.
+  bool _restartRequested = false;
+  bool _disposed = false;
+
+  /// Tail of the save chain; saves never overlap.
+  Future<void> _saveChain = Future.value();
+
+  /// Save that is waiting for its turn and will pick up all changes so far.
+  Future<void>? _pendingSave;
+  int _savedLogCount = 0;
   final Map<String, int> _stalledSince = {};
   final List<LogEntry> _logs = [];
 
@@ -55,11 +86,11 @@ class Download implements GlobalConfig {
   Throttle get sharedThrottle => _context.sharedThrottle;
 
   @override
-  int get maxRetries => _context.maxRetries;
+  int get maxRetries => _meta.maxRetries ?? _context.maxRetries;
   @override
-  int get retryDelay => _context.retryDelay;
+  int get retryDelay => _meta.retryDelay ?? _context.retryDelay;
   @override
-  num get retryBackoff => _context.retryBackoff;
+  num get retryBackoff => _meta.retryBackoff ?? _context.retryBackoff;
   @override
   int get speedSampleWindow => _context.speedSampleWindow;
   @override
@@ -71,6 +102,8 @@ class Download implements GlobalConfig {
     return {..._context.headers, ...local};
   }
 
+  @override
+  ChunkMode get chunkMode => _meta.chunkMode ?? _context.chunkMode;
   @override
   int get targetChunkCount =>
       _meta.targetChunkCount ?? _context.targetChunkCount;
@@ -91,10 +124,11 @@ class Download implements GlobalConfig {
   Download(String id, String url, DownloadOptions options, DlxContext context)
       : this._(id, url, options, context, null, const []);
 
-  Download._(this.id, this.url, this.options, this._context,
+  Download._(this.id, String url, this.options, this._context,
       MetaFile? initialMeta, List<LogEntry> initialLogs) {
     _throttle = Throttle(options.speedLimit ?? 0);
     _logs.addAll(initialLogs);
+    _savedLogCount = initialLogs.length;
     if (initialMeta != null) {
       _meta = initialMeta;
       if (initialMeta.speedLimit != null) {
@@ -110,8 +144,18 @@ class Download implements GlobalConfig {
       if (options.minChunkSize != null) _meta.minChunkSize = options.minChunkSize;
       if (options.journal != null) _meta.journal = options.journal;
       if (options.description != null) _meta.description = options.description;
-      if (options.metadata != null) _meta.metadata = options.metadata;
-      if (options.headers != null) _meta.headers = options.headers;
+      if (options.targetChunkCount != null) {
+        _meta.targetChunkCount = options.targetChunkCount;
+      }
+      if (options.chunkMode != null) _meta.chunkMode = options.chunkMode;
+      if (options.maxRetries != null) _meta.maxRetries = options.maxRetries;
+      if (options.retryDelay != null) _meta.retryDelay = options.retryDelay;
+      if (options.retryBackoff != null) {
+        _meta.retryBackoff = options.retryBackoff;
+      }
+      // Copies, so later changes don't leak into the caller's maps.
+      if (options.metadata != null) _meta.metadata = {...options.metadata!};
+      if (options.headers != null) _meta.headers = {...options.headers!};
       addLog(code: 'download.created', params: {'url': url, 'options': options.toString()});
     }
     emitter.onType<ChunkLifecycleEvent>((payload) {
@@ -186,64 +230,85 @@ class Download implements GlobalConfig {
     _journalWrite(event);
   }
 
-  /// Start (or resume) the download. Completes on finish/pause/error.
-  Future<void> start() {
-    if (_state == DownloadState.completed) return Future.value();
+  /// True from [start] until the run has fully ended, including pausing.
+  bool get isRunning => _runningPromise != null;
 
-    if (_runningPromise != null) {
-      return _runningPromise!;
+  /// True while a pause or cancel is taking effect.
+  bool get isStopping => isRunning && _pauseRequested;
+
+  /// Completes when the current run (if any) has ended.
+  Future<void> whenIdle() => _runningPromise ?? Future.value();
+
+  /// Start (or resume) the download. Completes on finish/pause/error. Called
+  /// while a pause is still taking effect, it starts again as soon as the old
+  /// run has ended.
+  Future<void> start() {
+    if (_state == DownloadState.completed || _disposed) return Future.value();
+
+    final running = _runningPromise;
+    if (running != null) {
+      if (!_pauseRequested) return running;
+      _restartRequested = true;
+      return running.then((_) =>
+          _restartRequested || isRunning ? start() : Future<void>.value());
     }
 
     _pauseRequested = false;
     _cancelRequested = false;
+    _restartRequested = false;
     _meta.errorMessage = null;
-    final p = _execute().whenComplete(() {
-      _runningPromise = null;
-    });
-    _runningPromise = p;
-    return p;
+    final signal = _runAbort = CancelToken();
+    // Set before the run starts: its first events may already call pause().
+    final done = Completer<void>();
+    _runningPromise = done.future;
+    done.complete(_execute(signal).whenComplete(() => _runningPromise = null));
+    return done.future;
   }
 
   /// Pause the download. Resumes from progress on the next [start] call.
   void pause() {
-    if (_state != DownloadState.downloading &&
-        _state != DownloadState.probing) {
-      return;
-    }
+    _restartRequested = false;
+    if (!isRunning) return;
     _pauseRequested = true;
-    for (final c in _chunks) {
-      c.pause();
-    }
+    _stopRun();
   }
 
   /// Cancel the download. Progress is preserved for potential resume.
   void cancel() {
+    _restartRequested = false;
+    if (!isRunning) return;
     _cancelRequested = true;
     _pauseRequested = true;
+    _stopRun();
+  }
+
+  void _stopRun() {
+    _runAbort?.cancel();
     for (final c in _chunks) {
       c.pause();
     }
   }
 
   /// Delete the downloaded file and its meta sidecar. Also cancels if running.
+  /// After clear() the Download object should be considered disposed.
   Future<void> clear() async {
+    _disposed = true;
     cancel();
-    final running = _runningPromise;
-    if (running != null) {
-      try {
-        await running;
-      } catch (_) {
-        /* ignore */
-      }
+    try {
+      await whenIdle();
+    } catch (_) {
+      /* ignore */
     }
-    await _safeUnlink(partFilePath);
-    await deleteMeta(io, MetaLocator(dir: cachePath, id: id))
-        .catchError((_) {});
-    await deleteLog(io, MetaLocator(dir: cachePath, id: id)).catchError((_) {});
-    await _safeUnlink(_journalPath());
+    // An unfinished save would bring the files back.
+    await _saveChain;
+    await safeUnlink(io, partFilePath);
+    final locator = MetaLocator(dir: cachePath, id: id);
+    await deleteMeta(io, locator).catchError((_) {});
+    await deleteLog(io, locator).catchError((_) {});
+    await safeUnlink(io, _journalPath());
     // HLS writes segments to {cachePath}/{id}-hls/ — clean up the directory.
-    if (_probe?.isHls == true || _meta.isHls == true) {
-      final session = HlsSession(id: id, context: _context);
+    if (_probe?.isHls == true || _meta.isHls) {
+      final session = _hlsSession();
       await session.cleanup(session.segDir());
     }
   }
@@ -255,6 +320,7 @@ class Download implements GlobalConfig {
     _throttle.setCapacity(bytesPerSec ?? 0);
     _meta.speedLimit = bytesPerSec;
     addLog(code: 'config.speedLimit', params: {'old': old ?? 0, 'new': bytesPerSec ?? 0, 'scope': ''});
+    _save();
   }
 
   /// Upper bound on live chunks; takes effect on the next split decision.
@@ -262,6 +328,7 @@ class Download implements GlobalConfig {
     final old = _meta.targetChunkCount;
     _meta.targetChunkCount = n;
     addLog(code: 'config.targetChunkCount', params: {'old': old ?? 0, 'new': n ?? 0, 'scope': ''});
+    _save();
   }
 
   /// Override the target directory for this download's final file.
@@ -269,6 +336,7 @@ class Download implements GlobalConfig {
     final old = _meta.targetPath;
     _meta.targetPath = path;
     addLog(code: 'config.targetPath', params: {'old': old ?? '', 'new': path ?? '', 'scope': ' (overridden)'});
+    _save();
   }
 
   /// Minimum bytes remaining before a chunk can be split.
@@ -276,6 +344,7 @@ class Download implements GlobalConfig {
     final old = _meta.minChunkSize;
     _meta.minChunkSize = bytes;
     addLog(code: 'config.minChunkSize', params: {'old': old ?? 0, 'new': bytes ?? 0, 'scope': ''});
+    _save();
   }
 
   /// Toggle NDJSON journal writing; takes effect on the next diagnostic event.
@@ -283,6 +352,59 @@ class Download implements GlobalConfig {
     final old = _meta.journal;
     _meta.journal = enabled;
     addLog(code: 'config.journal', params: {'old': '${old ?? false}', 'new': '${enabled ?? false}', 'scope': ''});
+    _save();
+  }
+
+  /// Chunking strategy; `single` stops further splits. null
+  /// follows the manager again.
+  void setChunkMode(ChunkMode? value) {
+    final old = _meta.chunkMode;
+    _meta.chunkMode = value;
+    addLog(code: 'config.chunkMode', params: {'old': old?.name ?? 'global', 'new': value?.name ?? 'global'});
+    _save();
+  }
+
+  /// Retries per request before it fails; takes effect on the next failure. null
+  /// follows the manager again.
+  void setMaxRetries(int? value) {
+    final old = _meta.maxRetries;
+    _meta.maxRetries = value;
+    addLog(code: 'config.maxRetries', params: {'old': old ?? 'global', 'new': value ?? 'global'});
+    _save();
+  }
+
+  /// Base delay (ms) between retries; takes effect on the next request. null
+  /// follows the manager again.
+  void setRetryDelay(int? value) {
+    final old = _meta.retryDelay;
+    _meta.retryDelay = value;
+    addLog(code: 'config.retryDelay', params: {'old': old ?? 'global', 'new': value ?? 'global'});
+    _save();
+  }
+
+  /// Multiplier applied to the delay after every retry. null
+  /// follows the manager again.
+  void setRetryBackoff(num? value) {
+    final old = _meta.retryBackoff;
+    _meta.retryBackoff = value;
+    addLog(code: 'config.retryBackoff', params: {'old': old ?? 'global', 'new': value ?? 'global'});
+    _save();
+  }
+
+  /// Continue from another address of the same file, for example when a signed
+  /// link has expired. The next [start] keeps the progress if the server
+  /// describes the same file there, and starts over otherwise. Throws a
+  /// [StateError] while running and after completion.
+  void setUrl(String url) {
+    if (isRunning) throw StateError('Pause the download to change its url');
+    if (_state == DownloadState.completed) {
+      throw StateError('The download is already complete');
+    }
+    final old = _meta.url;
+    _meta.url = url;
+    _meta.finalUrl = null;
+    addLog(code: 'config.url', params: {'old': old, 'new': url});
+    _save();
   }
 
   /// Override the filename. null clears the override (falls back to probe then URL).
@@ -290,6 +412,7 @@ class Download implements GlobalConfig {
     final old = _meta.filename;
     _meta.filename = name;
     addLog(code: 'config.filename', params: {'old': old ?? '', 'new': name ?? ''});
+    _save();
   }
 
   /// Set or clear the free-form description.
@@ -297,12 +420,13 @@ class Download implements GlobalConfig {
     final old = _meta.description;
     _meta.description = text;
     addLog(code: 'config.description', params: {'old': old ?? '', 'new': text ?? ''});
+    _save();
   }
 
   /// Merge key/value pairs into per-download metadata. null clears all metadata.
   /// Pass {key: null} to remove a single key.
   void setMetadata(Map<String, String?> patch) {
-    final current = _meta.metadata ?? {};
+    final current = {...?_meta.metadata};
     for (final entry in patch.entries) {
       if (entry.value == null) {
         current.remove(entry.key);
@@ -311,19 +435,21 @@ class Download implements GlobalConfig {
       }
     }
     _meta.metadata = current.isEmpty ? null : current;
-    addLog(code: 'config.metadata', params: {'patch': patch.toString()});
+    addLog(code: 'config.metadata', params: {'patch': jsonEncode(patch)});
+    _save();
   }
 
   /// Clear all metadata.
   void clearMetadata() {
     _meta.metadata = null;
     addLog(code: 'config.metadata', params: {'patch': 'cleared'});
+    _save();
   }
 
   /// Merge HTTP headers into per-download headers (merged on top of global).
   /// null value for a key removes that header from the local override.
   void setHeaders(Map<String, String?> patch) {
-    final current = _meta.headers ?? {};
+    final current = {...?_meta.headers};
     for (final entry in patch.entries) {
       if (entry.value == null) {
         current.remove(entry.key);
@@ -332,13 +458,17 @@ class Download implements GlobalConfig {
       }
     }
     _meta.headers = current.isEmpty ? null : current;
-    addLog(code: 'config.headers', params: {'patch': patch.toString()});
+    addLog(
+        code: 'config.headers',
+        params: {'patch': jsonEncode(redactHeaders(patch))});
+    _save();
   }
 
   /// Clear all per-download header overrides (reverts to global headers).
   void clearHeaders() {
     _meta.headers = null;
     addLog(code: 'config.headers', params: {'patch': 'cleared'});
+    _save();
   }
 
   /// Pre-allocate the part file to its final size. Requires `io.truncate` and a
@@ -379,7 +509,7 @@ class Download implements GlobalConfig {
               s.status == ChunkStatus.completed ||
               s.status == ChunkStatus.reassigned)
           .length;
-      final elapsed = _startedAt == 0 ? 0 : _nowMs() - _startedAt;
+      final elapsed = _elapsedMs;
       return DownloadDescription(
         id: id,
         url: url,
@@ -441,7 +571,7 @@ class Download implements GlobalConfig {
       etaMs: total != null && speed > 0
           ? ((total - downloaded) / speed * 1000).round()
           : null,
-      elapsedMs: _startedAt == 0 ? 0 : _nowMs() - _startedAt,
+      elapsedMs: _elapsedMs,
       activeChunks:
           snaps.where((s) => s.status == ChunkStatus.downloading).length,
       totalChunks: snaps.length,
@@ -499,46 +629,24 @@ class Download implements GlobalConfig {
     return lines.join('\n');
   }
 
-  Future<void> _execute() async {
+  Future<void> _execute(CancelToken signal) async {
     try {
-      if (_probe == null) {
-        _setState(DownloadState.probing);
-        addLog(code: 'probe.started', params: {'url': url});
-        try {
-          _probe = await probeUrl(ProbeOptions(
-            fetch: io.fetch,
-            url: url,
-            headers: headers,
-            filenameHint: _meta.filename,
-          ));
-        } catch (err) {
-          addLog(level: DiagnosticLevel.error, code: 'probe.error', params: {'message': err.toString()});
-          rethrow;
-        }
-        addLog(code: 'probe.completed', params: {
-          'size': _probe!.totalSize ?? -1,
-          'ranges': _probe!.acceptsRanges ? 'yes' : 'no',
-          'filename': _probe!.filename,
-        });
-      }
+      _setState(DownloadState.probing);
+      // Keep the last good probe if this one gets interrupted.
+      var probe = _probe = await _runProbe(signal);
+      if (await _settleIfStopped()) return;
 
-      if (_probe!.isHls) {
-        await _runHls();
+      if (probe.isHls) {
+        await _runHls(probe, signal);
         return;
       }
 
       await _ensureTargetDirs();
-      await _loadOrInitMeta();
+      await _prepareChunks(probe);
+      if (await _settleIfStopped()) return;
 
-      if (_cancelRequested) {
-        _setState(DownloadState.cancelled);
-        return;
-      }
-
-      if (_chunks.isEmpty) _instantiateChunksFromMeta();
-      // Zero-byte downloads: ensure the .part file exists so rename() has
-      // something to move on finalize, then short-circuit.
-      if (_probe?.totalSize == 0) {
+      if (probe.totalSize == 0) {
+        // Nothing to request, but finalize needs a file to move.
         await io.writeFile(partFilePath, Uint8List(0));
         await _finalize();
         return;
@@ -549,66 +657,134 @@ class Download implements GlobalConfig {
       }
 
       _setState(DownloadState.downloading);
-      _startedAt = _nowMs();
-
+      final recovery = _RecoveryState();
       while (true) {
         await alloc();
-        _startProgressTimer();
         await _driveChunks();
-        _stopProgressTimer();
-
-        if (_cancelRequested || _pauseRequested) break;
-
-        // Server ignored our Range header (200 instead of 206): chunked bytes
-        // would be garbage, so restart once as a single full-body download.
-        final rangeNotHonored = _chunks.any((c) =>
-            c.status == ChunkStatus.failed &&
-            c.failureCode == 'range-not-honored');
-        if (rangeNotHonored && !_rangeFallbackDone && _probe != null) {
-          _rangeFallbackDone = true;
-          addLog(level: DiagnosticLevel.warn, code: 'range.fallback');
-          _probe = _probe!.copyWith(acceptsRanges: false);
-          _chunks = [];
-          _meta.chunks = [];
-          await _safeUnlink(partFilePath);
-          await _loadOrInitMeta(forceFresh: true);
-          _instantiateChunksFromMeta();
-          continue;
-        }
-        break;
+        if (await _settleIfStopped()) return;
+        final failed = _firstFailed();
+        if (failed == null) break;
+        final recovered = await _recover(probe, recovery, signal);
+        if (await _settleIfStopped()) return;
+        if (recovered == null) throw _failureOf(failed);
+        probe = recovered;
       }
-
-      if (_cancelRequested) {
-        _setState(DownloadState.cancelled);
-        await _persistCurrentMeta();
-        return;
-      }
-      if (_pauseRequested) {
-        _setState(DownloadState.paused);
-        await _persistCurrentMeta();
-        return;
-      }
-      if (_isAllComplete()) {
-        await _finalize();
-        return;
-      }
-      // Any chunk failed permanently → mark error.
-      final hasFailed = _chunks.any((c) => c.status == ChunkStatus.failed);
-      if (hasFailed) {
-        _setState(DownloadState.error);
-        await _persistCurrentMeta();
-        return;
-      }
-      // Shouldn't happen, but be defensive.
-      _setState(DownloadState.paused);
-      await _persistCurrentMeta();
+      await _finalize();
     } catch (err) {
+      if (await _settleIfStopped()) return;
+      await _failWith(err);
+    } finally {
       _stopProgressTimer();
-      _setState(DownloadState.error);
-      _meta.errorMessage = err.toString();
-      emitter.emit(ErrorEvent(id, error: err, fatal: true));
-      await _persistCurrentMeta().catchError((_) {});
+      _aggregate.clear();
+      _endedAt = _nowMs();
     }
+  }
+
+  /// Handles a pause or cancel request. Returns true when the run must end.
+  Future<bool> _settleIfStopped() async {
+    if (!_pauseRequested && !_cancelRequested) return false;
+    _stopProgressTimer();
+    _setState(
+        _cancelRequested ? DownloadState.cancelled : DownloadState.paused);
+    await _save();
+    return true;
+  }
+
+  Future<void> _failWith(Object error) async {
+    _stopProgressTimer();
+    _meta.errorMessage = _messageOf(error);
+    _setState(DownloadState.error);
+    emitter.emit(ErrorEvent(id, error: error, fatal: true));
+    await _save();
+  }
+
+  Future<ProbeResult> _runProbe(CancelToken signal) async {
+    addLog(code: 'probe.started', params: {'url': url});
+    try {
+      final probe = await withRetry(
+        (_) => probeUrl(ProbeOptions(
+          fetch: io.fetch,
+          url: url,
+          headers: headers,
+          signal: signal,
+          timeoutMs: requestTimeout,
+          filenameHint: _meta.filename,
+        )),
+        RetryOptions(
+          maxRetries: maxRetries,
+          retryDelay: retryDelay,
+          retryBackoff: retryBackoff,
+          signal: signal,
+        ),
+      );
+      addLog(code: 'probe.completed', params: {
+        'size': probe.totalSize ?? -1,
+        'ranges': probe.acceptsRanges ? 'yes' : 'no',
+        'filename': probe.filename,
+      });
+      return probe;
+    } catch (err) {
+      if (!signal.isCancelled) {
+        addLog(
+            level: DiagnosticLevel.error,
+            code: 'probe.error',
+            params: {'message': _messageOf(err)});
+      }
+      rethrow;
+    }
+  }
+
+  /// Reacts to failed chunks the download itself can fix. Returns the probe to
+  /// continue with, or null when the failure is final.
+  Future<ProbeResult?> _recover(
+      ProbeResult probe, _RecoveryState state, CancelToken signal) async {
+    final codes = {
+      for (final c in _chunks)
+        if (c.status == ChunkStatus.failed) c.failureCode,
+    };
+
+    if (codes.contains(failureContentEncoded)) {
+      // Decoded size is unknown: stream the whole body from the start.
+      addLog(level: DiagnosticLevel.warn, code: 'encoding.fallback');
+      return _adoptProbe(
+          probe.copyWith(acceptsRanges: false, unknownSize: true),
+          forceFresh: true);
+    }
+
+    if (codes.contains(failureRangeNotHonored)) {
+      if (!state.resourceRestartDone) {
+        final fresh = await _runProbe(signal);
+        if (!canResumeAgainst(_meta, fresh)) {
+          state.resourceRestartDone = true;
+          addLog(level: DiagnosticLevel.warn, code: 'resource.changed');
+          return _adoptProbe(fresh, forceFresh: true);
+        }
+      }
+      if (state.rangeFallbackDone) return null;
+      state.rangeFallbackDone = true;
+      addLog(level: DiagnosticLevel.warn, code: 'range.fallback');
+      return _adoptProbe(probe.copyWith(acceptsRanges: false),
+          forceFresh: true);
+    }
+
+    // A rejected redirect target is often an expired signed URL. Requesting
+    // another one is worth it as long as every round gets further.
+    final refreshable =
+        probe.finalUrl != url && downloadedBytes > state.refreshedAt;
+    if (codes.contains(failureLinkRejected) && refreshable) {
+      state.refreshedAt = downloadedBytes;
+      addLog(level: DiagnosticLevel.warn, code: 'link.refresh');
+      return _adoptProbe(await _runProbe(signal), forceFresh: false);
+    }
+    return null;
+  }
+
+  Future<ProbeResult> _adoptProbe(ProbeResult probe,
+      {required bool forceFresh}) async {
+    _probe = probe;
+    _meta.chunks = getChunkSnapshots();
+    await _prepareChunks(probe, forceFresh: forceFresh);
+    return probe;
   }
 
   Future<void> _ensureTargetDirs() async {
@@ -618,87 +794,104 @@ class Download implements GlobalConfig {
     }
   }
 
-  /// Reconciles in-memory meta with a fresh probe. Keeps resumable chunks;
-  /// otherwise rebuilds the chunk plan and discards any leftover part file.
-  Future<void> _loadOrInitMeta({bool forceFresh = false}) async {
-    final probe = _probe;
-    if (probe == null) throw StateError('Probe missing — unreachable');
-    final locator = MetaLocator(dir: cachePath, id: id);
-    final hasResumableChunks = !forceFresh &&
-        _meta.chunks.isNotEmpty &&
-        canResumeAgainst(_meta, probe);
-
-    if (hasResumableChunks) {
-      applyProbeToMeta(_meta, probe, _meta.chunks);
-      await persistMeta(io, locator, _meta);
-      return;
+  /// Builds this run's chunks. Progress from an earlier run is kept only when
+  /// the probe describes the same resource and the part file really holds the
+  /// recorded bytes; otherwise everything is planned from scratch.
+  Future<void> _prepareChunks(ProbeResult probe,
+      {bool forceFresh = false}) async {
+    final resumable = !forceFresh && await _canResume(probe);
+    if (!resumable) {
+      if (!forceFresh && _meta.chunks.any((c) => c.downloadedBytes > 0)) {
+        addLog(level: DiagnosticLevel.warn, code: 'resource.changed');
+      }
+      await safeUnlink(io, partFilePath);
     }
+    applyProbeToMeta(
+        _meta, probe, resumable ? _meta.chunks : _planSnapshots(probe));
+    _chunks = _meta.chunks.map((snap) => _buildChunk(snap, probe)).toList();
+    _chunkSeq = max(_chunkSeq, _chunks.length);
+    await persist();
+  }
 
-    // Fresh chunks needed — any partial file can't be trusted.
-    if (_meta.chunks.isNotEmpty) {
-      await _safeUnlink(partFilePath);
+  Future<bool> _canResume(ProbeResult probe) async {
+    final chunks = _meta.chunks;
+    if (chunks.isEmpty || chunks.any((c) => c.isSegment == true)) return false;
+    if (!canResumeAgainst(_meta, probe)) return false;
+    // Several chunks can't be fetched without range requests.
+    if (chunks.length > 1 && !probe.acceptsRanges) return false;
+
+    final written = chunks.fold(
+        0,
+        (end, c) =>
+            c.downloadedBytes > 0 ? max(end, c.offset + c.downloadedBytes) : end);
+    if (written == 0) return true;
+    if (!await io.exists(partFilePath)) return false;
+    if (io.fileSize == null) return true;
+    final size = await _sizeOf(partFilePath) ?? 0;
+    final total = probe.totalSize;
+    return size >= written && (total == null || size <= total);
+  }
+
+  /// Size of [path], or null when it can't be determined.
+  Future<int?> _sizeOf(String path) async {
+    try {
+      return await io.fileSize?.call(path);
+    } catch (_) {
+      return null;
     }
-    final mode = options.chunkMode ?? DefaultConfig.chunkMode;
-    final chunkCount = mode == ChunkMode.single ||
-            !probe.acceptsRanges ||
-            probe.totalSize == null
-        ? 1
-        : (options.targetChunkCount ?? targetChunkCount);
+  }
+
+  List<ChunkSnapshot> _planSnapshots(ProbeResult probe) {
+    final totalSize = probe.totalSize;
     // Unknown total size: a single open-ended chunk that streams until EOF.
-    final plans = probe.totalSize == null
+    final plans = totalSize == null
         ? const [
             ChunkPlan(offset: 0, length: unknownSizeLength, downloadedBytes: 0)
           ]
         : planChunks(PlanOptions(
-            totalSize: probe.totalSize!,
-            targetChunkCount: chunkCount,
+            totalSize: totalSize,
+            targetChunkCount:
+                chunkMode == ChunkMode.single || !probe.acceptsRanges
+                    ? 1
+                    : targetChunkCount,
             minChunkSize: minChunkSize,
           ));
-    final snapshots = <ChunkSnapshot>[];
-    for (var i = 0; i < plans.length; i += 1) {
-      final p = plans[i];
-      snapshots.add(ChunkSnapshot(
-        id: '$id-c$i',
-        offset: p.offset,
-        length: p.length,
-        downloadedBytes: p.downloadedBytes,
-        status: ChunkStatus.pending,
-        quality: ChunkQuality.good,
-        retries: 0,
-      ));
-    }
-    applyProbeToMeta(_meta, probe, snapshots);
-    await persistMeta(io, locator, _meta);
+    return [
+      for (final (i, plan) in plans.indexed)
+        ChunkSnapshot(
+          id: '$id-c$i',
+          offset: plan.offset,
+          length: plan.length,
+          downloadedBytes: plan.downloadedBytes,
+          status: ChunkStatus.pending,
+          quality: ChunkQuality.good,
+          retries: 0,
+        ),
+    ];
   }
 
-  void _instantiateChunksFromMeta() {
-    final probe = _probe;
-    if (probe == null) throw StateError('Probe missing — unreachable');
-    final acceptsRanges = probe.acceptsRanges;
-    _chunks =
-        _meta.chunks.map((snap) => _buildChunk(snap, acceptsRanges)).toList();
-    _chunkSeq = _chunkSeq > _chunks.length ? _chunkSeq : _chunks.length;
-  }
-
-  Chunk _buildChunk(ChunkSnapshot snap, bool acceptsRanges) {
-    // Segment chunks (HLS) download their own URI into their own file from
-    // byte 0, never split, and don't use Range (optimistic resume restarts).
+  Chunk _buildChunk(ChunkSnapshot snap, ProbeResult probe) {
+    // Segment chunks (HLS) download their own URI into their own file and are
+    // never split. Only #EXT-X-BYTERANGE segments need range requests.
     final isSegment = snap.isSegment == true;
     return Chunk(ChunkParams(
       id: snap.id,
       downloadId: id,
-      url: isSegment ? (snap.uri ?? url) : (_probe?.finalUrl ?? url),
+      url: isSegment ? (snap.uri ?? url) : probe.finalUrl,
+      originUrl: url,
       targetFilePath:
           isSegment ? (snap.targetFilePath ?? partFilePath) : partFilePath,
       offset: snap.offset,
+      remoteOffset: isSegment ? snap.remoteOffset : null,
       length: snap.length,
       initialDownloadedBytes: snap.downloadedBytes,
-      acceptsRanges: isSegment ? false : acceptsRanges,
+      acceptsRanges: isSegment ? snap.remoteOffset != null : probe.acceptsRanges,
       isSegment: isSegment,
       uri: isSegment ? snap.uri : null,
       durationSec: isSegment ? snap.durationSec?.toDouble() : null,
-      etag: _probe?.etag,
-      lastModified: _probe?.lastModified,
+      // The probe's validators describe the playlist, not its segments.
+      etag: isSegment ? null : probe.etag,
+      lastModified: isSegment ? null : probe.lastModified,
       global: this,
       emitter: emitter,
       throttle: (bytes, signal) async {
@@ -709,110 +902,101 @@ class Download implements GlobalConfig {
     ));
   }
 
+  /// Runs all unfinished chunks; completes once none is running any more.
   Future<void> _driveChunks() async {
+    if (_pauseRequested || _cancelRequested) return;
     final runners = <String, Future<void>>{};
     final done = <String>{};
 
     void launch(Chunk chunk) {
-      if (chunk.status == ChunkStatus.completed) return;
       _aggregate.add(chunk.id, chunk.speedTracker);
       runners[chunk.id] = chunk.run().whenComplete(() => done.add(chunk.id));
     }
 
-    // HLS segment downloads can have hundreds of chunks; cap how many run at
-    // once so we don't fire one request per segment. The cap is the configured
-    // target chunk count. Normal (non-segment) downloads keep their existing
-    // behaviour — every planned chunk launches immediately and the dynamic
+    // A playlist can have hundreds of segments, so cap how many run at once.
+    // Normal downloads launch every planned chunk immediately; the dynamic
     // splitter grows them up to targetChunkCount.
-    final segmentMode = _chunks.any((c) => c.isSegment);
-    final concurrency = segmentMode
-        ? (options.targetChunkCount ?? targetChunkCount).clamp(1, 1 << 30)
-        : (1 << 30);
-
-    // Launch up to `concurrency` chunks; the rest wait until a slot frees up.
-    // A chunk is launchable when it isn't finished and isn't already running.
-    // (On resume, chunks may be `paused`, not `pending`, so don't filter on
-    // `pending` alone — that would skip resumable chunks.)
+    final segmentMode = _isSegmentMode;
     void launchPending() {
       for (final c in _chunks) {
-        if (runners.length >= concurrency) break;
-        if (c.status == ChunkStatus.completed ||
-            c.status == ChunkStatus.reassigned ||
-            c.status == ChunkStatus.failed ||
-            runners.containsKey(c.id)) {
-          continue;
+        if (segmentMode && runners.length >= max(1, targetChunkCount)) break;
+        if (c.status == ChunkStatus.pending && !runners.containsKey(c.id)) {
+          launch(c);
         }
-        launch(c);
       }
     }
 
+    _startProgressTimer();
     launchPending();
 
     while (runners.isNotEmpty) {
       await Future.any(runners.values);
-      for (final id in runners.keys.where(done.contains).toList()) {
-        runners.remove(id);
-      }
+      runners.removeWhere((id, _) => done.contains(id));
 
       if (_pauseRequested || _cancelRequested) {
         await Future.wait(runners.values);
-        runners.clear();
         break;
       }
 
-      final probe = _probe;
-      final splitAllowed = (probe?.acceptsRanges ?? false) &&
-          probe?.totalSize != null &&
-          !_chunks.any((c) => c.status == ChunkStatus.failed);
-      final candidate = splitAllowed
-          ? findSplitCandidate(FindSplitOptions(
-              activeChunks: _chunks
-                  .where((c) =>
-                      c.status != ChunkStatus.completed &&
-                      c.status != ChunkStatus.failed &&
-                      c.status != ChunkStatus.reassigned)
-                  .toList(),
-              maxChunks: options.targetChunkCount ?? targetChunkCount,
-              minChunkSize: minChunkSize,
-              trigger: SplitReason.completedReassign,
-            ))
-          : null;
-      if (candidate != null) {
-        final newSnap = ChunkSnapshot(
-          id: '$id-c$_chunkSeq',
-          offset: candidate.newRange.offset,
-          length: candidate.newRange.length,
-          downloadedBytes: 0,
-          status: ChunkStatus.pending,
-          quality: ChunkQuality.good,
-          retries: 0,
-        );
-        _chunkSeq += 1;
-        final newChunk = _buildChunk(newSnap, _probe?.acceptsRanges ?? false);
-        _chunks.add(newChunk);
-        addLog(code: 'chunk.split', params: {
-          'source': candidate.chunk.id,
-          'id': newChunk.id,
-          'offset': candidate.newRange.offset,
-          'end': candidate.newRange.offset + candidate.newRange.length,
-          'length': candidate.newRange.length,
-        });
-        emitter.emit(ChunkSplitEvent(
-          id,
-          sourceChunkId: candidate.chunk.id,
-          newChunkId: newChunk.id,
-          splitOffset: candidate.newRange.offset,
-          reason: candidate.reason,
-        ));
-        launch(newChunk);
-      }
-
-      // Fill any freed slots with still-pending chunks (segment mode). No-op
-      // for normal downloads, where every chunk launched up front.
+      final added = segmentMode ? null : _splitChunk();
+      if (added != null) launch(added);
       launchPending();
 
-      await _persistCurrentMeta().catchError((_) {});
+      await _save();
     }
+    _stopProgressTimer();
+  }
+
+  /// Hands half of the slowest chunk's remaining range to a new chunk.
+  Chunk? _splitChunk() {
+    final probe = _probe;
+    if (probe == null || !probe.acceptsRanges || probe.totalSize == null) {
+      return null;
+    }
+    if (chunkMode == ChunkMode.single || _firstFailed() != null) return null;
+    final candidate = findSplitCandidate(FindSplitOptions(
+      activeChunks: _chunks
+          .where((c) =>
+              c.status != ChunkStatus.completed &&
+              c.status != ChunkStatus.failed &&
+              c.status != ChunkStatus.reassigned)
+          .toList(),
+      maxChunks: targetChunkCount,
+      minChunkSize: minChunkSize,
+      trigger: SplitReason.completedReassign,
+    ));
+    if (candidate == null) return null;
+
+    final range = candidate.newRange;
+    final chunk = _buildChunk(
+      ChunkSnapshot(
+        id: '$id-c$_chunkSeq',
+        offset: range.offset,
+        length: range.length,
+        downloadedBytes: 0,
+        status: ChunkStatus.pending,
+        quality: ChunkQuality.good,
+        retries: 0,
+      ),
+      probe,
+    );
+    _chunkSeq += 1;
+    _chunks.add(chunk);
+    addLog(code: 'chunk.split', params: {
+      'source': candidate.chunk.id,
+      'id': chunk.id,
+      'offset': range.offset,
+      'end': range.offset + range.length,
+      'length': range.length,
+    });
+    emitter.emit(ChunkSplitEvent(
+      id,
+      sourceChunkId: candidate.chunk.id,
+      newChunkId: chunk.id,
+      splitOffset: range.offset,
+      reason: candidate.reason,
+    ));
+    return chunk;
   }
 
   /// HLS download via the unified chunk pipeline. Each segment is an isSegment
@@ -820,184 +1004,180 @@ class Download implements GlobalConfig {
   /// (with concurrency capped at targetChunkCount), then are concatenated into
   /// the final output. The playlist is re-resolved every run so resume picks up
   /// fresh segment URIs and skips already-downloaded segment files.
-  Future<void> _runHls() async {
-    final baseFilename = filename;
-    final outputPath = targetFilePath;
-    final session = HlsSession(id: id, context: _context);
+  Future<void> _runHls(ProbeResult probe, CancelToken signal) async {
+    final session = _hlsSession();
+    await _ensureTargetDirs();
+    final resolution = await session.resolve(url, signal: signal);
+    if (await _settleIfStopped()) return;
 
-    try {
-      await _ensureTargetDirs();
-      final resolution = await session.resolve(url);
-
-      if (resolution is HlsMultiStreamResult) {
-        addLog(code: 'hls.multi-stream', params: {'count': resolution.streams.length});
-        await session.registerStreams(resolution.streams, baseFilename, outputPath);
-        addLog(code: 'hls.streams-registered', params: {'count': resolution.streams.length});
-        _setState(DownloadState.completed);
-        _meta.completedAt = _nowMs();
-        await _persistCurrentMeta().catchError((_) {});
-        return;
-      }
-
-      final segments = (resolution as HlsMediaResolution).playlist.segments;
-      final segDir = session.segDir();
-      await io.mkdir(segDir);
-
-      // Plan each segment as an isSegment chunk. Already-downloaded segment
-      // files (present + non-empty) are marked completed so resume skips them.
-      final fileSize = io.fileSize;
-      final snapshots = <ChunkSnapshot>[];
-      for (var i = 0; i < segments.length; i++) {
-        final seg = segments[i];
-        final segPath = session.segPath(i);
-        var done = 0;
-        var status = ChunkStatus.pending;
-        if (await io.exists(segPath)) {
-          int? size;
-          if (fileSize != null) {
-            try {
-              size = await fileSize(segPath);
-            } catch (_) {
-              size = null;
-            }
-          }
-          if (size != null && size > 0) {
-            done = size;
-            status = ChunkStatus.completed;
-          }
-        }
-        snapshots.add(ChunkSnapshot(
-          id: '$id-c$i',
-          offset: 0,
-          length: status == ChunkStatus.completed ? done : unknownSizeLength,
-          downloadedBytes: done,
-          status: status,
-          quality: ChunkQuality.good,
-          retries: 0,
-          isSegment: true,
-          targetFilePath: segPath,
-          uri: seg.uri,
-          durationSec: seg.durationSec,
-        ));
-      }
-
-      final alreadyDone = snapshots.where((s) => s.status == ChunkStatus.completed).length;
-      addLog(code: 'hls.segments-planned', params: {'total': segments.length, 'done': alreadyDone});
-      _meta.isHls = true;
-      final probe = _probe;
-      if (probe != null) {
-        applyProbeToMeta(_meta, probe, snapshots);
-      } else {
-        _meta.chunks = snapshots;
-      }
-      _chunkSeq = _chunkSeq > snapshots.length ? _chunkSeq : snapshots.length;
-      _chunks = snapshots.map((snap) => _buildChunk(snap, false)).toList();
-      await _persistCurrentMeta().catchError((_) {});
-
-      if (_cancelRequested) {
-        _setState(DownloadState.cancelled);
-        await _persistCurrentMeta().catchError((_) {});
-        return;
-      }
-
-      _setState(DownloadState.downloading);
-      _startedAt = _nowMs();
-      _startProgressTimer();
-      await _driveChunks();
-      _stopProgressTimer();
-
-      if (_cancelRequested) {
-        _setState(DownloadState.cancelled);
-        await _persistCurrentMeta().catchError((_) {});
-        return;
-      }
-      if (_pauseRequested) {
-        _setState(DownloadState.paused);
-        await _persistCurrentMeta().catchError((_) {});
-        return;
-      }
-      final failed =
-          _chunks.where((c) => c.status == ChunkStatus.failed).toList();
-      if (failed.isNotEmpty) {
-        _setState(DownloadState.error);
-        _meta.errorMessage =
-            failed.first.lastError ?? 'segment download failed';
-        await _persistCurrentMeta().catchError((_) {});
-        emitter.emit(ErrorEvent(
-          id,
-          error: Exception(_meta.errorMessage),
-          fatal: true,
-        ));
-        return;
-      }
-
-      // All segments downloaded — concat into the final output and clean up.
-      final segmentPaths = List.generate(_chunks.length, session.segPath);
-      addLog(code: 'hls.concat-started', params: {'segments': segmentPaths.length, 'output': outputPath});
-      await session.concat(segmentPaths, outputPath);
-      await session.cleanup(segDir);
-      addLog(code: 'hls.concat-completed', params: {'output': outputPath});
-
-      _setState(DownloadState.completed);
+    if (resolution is HlsMultiStreamResult) {
+      final count = resolution.streams.length;
+      addLog(code: 'hls.multi-stream', params: {'count': count});
+      await session.registerStreams(
+        resolution.streams,
+        filename,
+        targetFilePath,
+        sourceUrl: url,
+        headers: _meta.headers ?? const {},
+      );
+      addLog(code: 'hls.streams-registered', params: {'count': count});
       _meta.completedAt = _nowMs();
-      await _persistCurrentMeta().catchError((_) {});
-      emitter.emit(CompletedEvent(
-        id,
-        filename: filename,
-        totalBytes: downloadedBytes,
-        durationMs: _startedAt == 0 ? 0 : _nowMs() - _startedAt,
-      ));
-    } catch (err) {
-      _stopProgressTimer();
-      if (_cancelRequested) {
-        _setState(DownloadState.cancelled);
-        await _persistCurrentMeta().catchError((_) {});
-        return;
-      }
-      if (_pauseRequested) {
-        _setState(DownloadState.paused);
-        await _persistCurrentMeta().catchError((_) {});
-        return;
-      }
-      _setState(DownloadState.error);
-      _meta.errorMessage = err.toString();
-      emitter.emit(ErrorEvent(id, error: err, fatal: true));
-      await _persistCurrentMeta().catchError((_) {});
+      _setState(DownloadState.completed);
+      await _save();
+      return;
     }
+
+    await io.mkdir(session.segDir());
+    final parts = planParts((resolution as HlsMediaResolution).playlist);
+    final snapshots = await _planSegments(session, parts);
+    addLog(code: 'hls.segments-planned', params: {
+      'total': snapshots.length,
+      'done': snapshots.where((s) => s.status == ChunkStatus.completed).length,
+    });
+    applyProbeToMeta(_meta, probe, snapshots);
+    _chunks = snapshots.map((snap) => _buildChunk(snap, probe)).toList();
+    await persist();
+    if (await _settleIfStopped()) return;
+
+    _setState(DownloadState.downloading);
+    await _driveChunks();
+    if (await _settleIfStopped()) return;
+    final failed = _firstFailed();
+    if (failed != null) throw _failureOf(failed);
+
+    // All segments downloaded — concat into the final output and clean up.
+    final segmentPaths = List.generate(_chunks.length, session.segPath);
+    final target = await _claimOutput();
+    try {
+      addLog(code: 'hls.concat-started', params: {
+        'segments': segmentPaths.length,
+        'output': target.path,
+      });
+      await session.concat(segmentPaths, target.path);
+    } catch (_) {
+      // Don't leave a truncated video that looks finished.
+      await safeUnlink(io, target.path);
+      rethrow;
+    } finally {
+      target.release();
+    }
+    _meta.filename = target.filename;
+    await session.cleanup(session.segDir());
+    addLog(code: 'hls.concat-completed', params: {'output': target.path});
+    await _complete();
+  }
+
+  /// One snapshot per part; parts already on disk are marked completed.
+  Future<List<ChunkSnapshot>> _planSegments(
+      HlsSession session, List<HlsPart> parts) async {
+    final previous = _meta.chunks;
+    final samePlaylist = previous.length == parts.length;
+    final snapshots = <ChunkSnapshot>[];
+    for (final (i, part) in parts.indexed) {
+      final path = session.segPath(i);
+      final before = samePlaylist ? previous[i] : null;
+      final done = before != null && await _isSegmentDone(before, part, path);
+      if (!done) await safeUnlink(io, path);
+      snapshots.add(ChunkSnapshot(
+        id: '$id-c$i',
+        offset: 0,
+        length:
+            done ? before.length : (part.byteRange?.length ?? unknownSizeLength),
+        downloadedBytes: done ? before.downloadedBytes : 0,
+        status: done ? ChunkStatus.completed : ChunkStatus.pending,
+        quality: ChunkQuality.good,
+        retries: 0,
+        isSegment: true,
+        targetFilePath: path,
+        uri: part.uri,
+        durationSec: part.durationSec,
+        remoteOffset: part.byteRange?.offset,
+      ));
+    }
+    return snapshots;
+  }
+
+  /// The file alone proves nothing: it may be a partially written segment.
+  Future<bool> _isSegmentDone(
+      ChunkSnapshot before, HlsPart part, String path) async {
+    if (before.isSegment != true || before.status != ChunkStatus.completed) {
+      return false;
+    }
+    // Signed query strings change between runs, the path does not.
+    if (_withoutQuery(before.uri ?? '') != _withoutQuery(part.uri)) return false;
+    if (before.remoteOffset != part.byteRange?.offset) return false;
+    if (!await io.exists(path)) return false;
+    if (io.fileSize == null) return true;
+    return await _sizeOf(path) == before.downloadedBytes;
   }
 
   Future<void> _finalize() async {
-    final expected = _probe?.totalSize;
-    final fileSize = io.fileSize;
-    if (expected != null && expected > 0 && fileSize != null) {
-      int? actual;
-      try {
-        actual = await fileSize(partFilePath);
-      } catch (_) {
-        actual = null;
-      }
+    final expected = totalBytes;
+    if (expected != null && expected > 0) {
+      final actual = await _sizeOf(partFilePath);
       if (actual != null && actual != expected) {
-        addLog(level: DiagnosticLevel.error, code: 'finalize.size-mismatch', params: {'expected': expected, 'actual': actual});
-        final msg =
-            'size mismatch after download: expected $expected bytes, found $actual';
-        _setState(DownloadState.error);
-        _meta.errorMessage = msg;
-        emitter.emit(ErrorEvent(id, error: Exception(msg), fatal: true));
-        await _persistCurrentMeta().catchError((_) {});
-        return;
+        addLog(
+            level: DiagnosticLevel.error,
+            code: 'finalize.size-mismatch',
+            params: {'expected': expected, 'actual': actual});
+        throw Exception(
+            'size mismatch after download: expected $expected bytes, found $actual');
       }
     }
-    await io.rename(partFilePath, targetFilePath);
-    addLog(code: 'finalize.completed', params: {'path': targetFilePath});
+    // The target path may have changed since the run started.
+    await _ensureTargetDirs();
+    final target = await _claimOutput();
+    try {
+      await moveFile(io, partFilePath, target.path);
+    } finally {
+      target.release();
+    }
+    _meta.filename = target.filename;
+    addLog(code: 'finalize.completed', params: {'path': target.path});
+    await _complete();
+  }
+
+  Future<ClaimedTarget> _claimOutput() async {
+    final wanted = filename;
+    final target = await claimTarget(io, targetPath, wanted);
+    if (target.filename != wanted) {
+      addLog(
+          level: DiagnosticLevel.warn,
+          code: 'finalize.renamed',
+          params: {'wanted': wanted, 'filename': target.filename});
+    }
+    return target;
+  }
+
+  Future<void> _complete() async {
+    final bytes = downloadedBytes;
+    _endedAt = _nowMs();
+    _meta.completedAt = _endedAt;
     _setState(DownloadState.completed);
-    _meta.completedAt = _nowMs();
-    await _persistCurrentMeta().catchError((_) {});
+    addLog(code: 'download.completed', params: {
+      'bytes': bytes,
+      'duration': _formatDuration(_elapsedMs),
+    });
+    await _save();
     emitter.emit(CompletedEvent(
       id,
       filename: filename,
-      totalBytes: downloadedBytes,
-      durationMs: _startedAt == 0 ? 0 : _nowMs() - _startedAt,
+      totalBytes: bytes,
+      durationMs: _elapsedMs,
     ));
+  }
+
+  HlsSession _hlsSession() =>
+      HlsSession(id: id, context: _context, config: this);
+
+  int get _elapsedMs =>
+      _startedAt == 0 ? 0 : (_endedAt ?? _nowMs()) - _startedAt;
+
+  Chunk? _firstFailed() {
+    for (final c in _chunks) {
+      if (c.status == ChunkStatus.failed) return c;
+    }
+    return null;
   }
 
   bool _isAllComplete() {
@@ -1012,11 +1192,14 @@ class Download implements GlobalConfig {
     final prev = _state;
     _state = next;
     _meta.state = dehydrateState(next);
+    if (next == DownloadState.downloading) {
+      _startedAt = _nowMs();
+      _endedAt = null;
+    }
     emitter.emit(StateChangeEvent(id, previous: prev, current: next));
-    if (next == DownloadState.downloading && prev == DownloadState.paused) {
-      addLog(code: 'download.resumed');
-    } else if (next == DownloadState.downloading) {
-      addLog(code: 'download.started');
+    if (next == DownloadState.downloading) {
+      addLog(
+          code: downloadedBytes > 0 ? 'download.resumed' : 'download.started');
     } else if (next == DownloadState.paused) {
       addLog(code: 'download.paused');
     } else if (next == DownloadState.cancelled) {
@@ -1028,9 +1211,12 @@ class Download implements GlobalConfig {
 
   void _startProgressTimer() {
     if (_progressTimer != null) return;
-    _progressTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
+    _progressTimer = Timer.periodic(
+        const Duration(milliseconds: progressIntervalMs), (timer) {
       _emitProgress();
       _recoverStalledChunks();
+      // Bounds how much a crash can lose on long-running chunks.
+      if (timer.tick % persistEveryTicks == 0) _save();
     });
   }
 
@@ -1077,7 +1263,7 @@ class Download implements GlobalConfig {
               c.status == ChunkStatus.completed ||
               c.status == ChunkStatus.reassigned)
           .length;
-      final elapsed = _startedAt == 0 ? 0 : _nowMs() - _startedAt;
+      final elapsed = _elapsedMs;
       emitter.emit(ProgressEvent(
         id,
         totalBytes: null,
@@ -1127,19 +1313,35 @@ class Download implements GlobalConfig {
     append(_journalPath(), line).catchError((_) {});
   }
 
-  Future<void> _persistCurrentMeta() async {
+  /// Writes the meta sidecar and log. Calls are serialised, and those made
+  /// while another save is running share a single follow-up save.
+  Future<void> persist() {
+    final pending = _pendingSave;
+    if (pending != null) return pending;
+    final save = _saveChain.then((_) async {
+      _pendingSave = null;
+      if (!_disposed) await _writeSidecars();
+    });
+    _pendingSave = save;
+    _saveChain = save.catchError((_) {});
+    return save;
+  }
+
+  /// [persist] with failures ignored; the next save retries a failed one.
+  Future<void> _save() => persist().catchError((_) {});
+
+  Future<void> _writeSidecars() async {
     final locator = MetaLocator(dir: cachePath, id: id);
     _meta.state = dehydrateState(_state);
     if (_chunks.isNotEmpty) _meta.chunks = getChunkSnapshots();
     await persistMeta(io, locator, _meta);
-    await persistLogs(io, locator, _logs).catchError((_) {});
-  }
-
-  Future<void> _safeUnlink(String path) async {
+    final count = _logs.length;
+    if (count == _savedLogCount) return;
     try {
-      if (await io.exists(path)) await io.unlink(path);
+      await persistLogs(io, locator, _logs);
+      _savedLogCount = count;
     } catch (_) {
-      /* ignore */
+      /* the log is informational; retried with the next save */
     }
   }
 }
@@ -1165,3 +1367,18 @@ String _trimNum(double n) {
   if (n == n.roundToDouble()) return n.toInt().toString();
   return n.toString();
 }
+
+Object _failureOf(Chunk chunk) =>
+    chunk.failure ??
+    Exception(chunk.lastError ?? 'chunk ${chunk.id} failed');
+
+/// Error text without Dart's class-name prefixes.
+String _messageOf(Object err) {
+  if (err is AbortError) return err.message;
+  if (err is TransientAbort) return err.message;
+  final text = err.toString();
+  const prefix = 'Exception: ';
+  return text.startsWith(prefix) ? text.substring(prefix.length) : text;
+}
+
+String _withoutQuery(String url) => url.replaceFirst(RegExp(r'[?#].*$'), '');

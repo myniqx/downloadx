@@ -5,9 +5,26 @@ import 'config.dart';
 import 'constants.dart';
 import 'events.dart';
 import 'io.dart';
+import 'request.dart';
 import 'retry.dart';
 import 'speed_tracker.dart';
 import 'types.dart';
+
+/// The request was answered with the full body instead of the requested range.
+const String failureRangeNotHonored = 'range-not-honored';
+
+/// The response was compressed, so sizes can't be trusted.
+const String failureContentEncoded = 'content-encoded';
+
+/// The URL itself was refused, possibly because the link expired.
+const String failureLinkRejected = 'link-rejected';
+
+const _linkRejectedStatus = {401, 403, 404, 410};
+
+/// Ends a stalled attempt so the request is issued again.
+class _StallRestart extends TransientAbort {
+  const _StallRestart(super.message);
+}
 
 /// Immutable configuration passed to a [Chunk] at construction.
 class ChunkParams {
@@ -20,11 +37,18 @@ class ChunkParams {
   /// The URL to fetch bytes from.
   final String url;
 
+  /// URL the headers were configured for; other hosts don't get credentials.
+  /// Defaults to [url].
+  final String? originUrl;
+
   /// Absolute path of the in-progress `.part` file.
   final String targetFilePath;
 
   /// Byte offset within the file where this chunk begins.
   final int offset;
+
+  /// Position in the remote resource, when it differs from [offset].
+  final int? remoteOffset;
 
   /// Number of bytes this chunk is responsible for.
   final int length;
@@ -67,8 +91,10 @@ class ChunkParams {
     required this.id,
     required this.downloadId,
     required this.url,
+    this.originUrl,
     required this.targetFilePath,
     required this.offset,
+    this.remoteOffset,
     required this.length,
     required this.initialDownloadedBytes,
     required this.acceptsRanges,
@@ -106,9 +132,15 @@ class Chunk {
 
   /// Set when the failure carries scheduling meaning for the Download.
   String? _failureCode;
+  Object? _failure;
 
   final SpeedTracker _tracker;
-  CancelToken? _abortController;
+
+  /// Aborts the current request; the retry loop may issue another one.
+  CancelToken? _attemptAbort;
+
+  /// Aborts the whole run, including the wait between two attempts.
+  CancelToken? _runAbort;
   final ChunkParams _params;
 
   Chunk(this._params)
@@ -117,7 +149,11 @@ class Chunk {
         offset = _params.offset,
         _length = _params.length,
         _downloadedBytes = _params.initialDownloadedBytes,
-        _tracker = SpeedTracker(_params.global.speedSampleWindow, _params.now);
+        _tracker = SpeedTracker(_params.global.speedSampleWindow, _params.now) {
+    if (_length > 0 && _downloadedBytes >= _length) {
+      _status = ChunkStatus.completed;
+    }
+  }
 
   /// Current byte length of this chunk (may shrink when the tail is split off).
   int get length => _length;
@@ -137,8 +173,12 @@ class Chunk {
   /// Live speed tracker for this chunk.
   SpeedTracker get speedTracker => _tracker;
 
-  /// Machine-readable failure code set on permanent failure (e.g. `'range-not-honored'`).
+  /// Why the chunk failed, when the Download can do something about it: one of
+  /// [failureRangeNotHonored], [failureContentEncoded], [failureLinkRejected].
   String? get failureCode => _failureCode;
+
+  /// The error behind a `failed` status.
+  Object? get failure => _failure;
 
   /// True for HLS segment chunks — never split, written from byte 0.
   bool get isSegment => _params.isSegment;
@@ -161,6 +201,7 @@ class Chunk {
         targetFilePath: _params.isSegment ? _params.targetFilePath : null,
         uri: _params.isSegment ? _params.uri : null,
         durationSec: _params.isSegment ? _params.durationSec : null,
+        remoteOffset: _params.isSegment ? _params.remoteOffset : null,
       );
 
   /// Shrink this chunk so the tail portion can be given to another chunk.
@@ -185,28 +226,33 @@ class Chunk {
       return;
     }
     _setStatus(ChunkStatus.paused);
-    _abortController?.cancel();
+    _abortRun();
   }
 
   /// Permanent stop — status becomes `failed` with reason.
   void fail(String reason) {
     _lastError = reason;
     _setStatus(ChunkStatus.failed);
-    _abortController?.cancel();
+    _abortRun();
   }
 
   /// Marks this chunk as reassigned (its range was moved to another chunk).
   void markReassigned() {
     _setStatus(ChunkStatus.reassigned);
-    _abortController?.cancel();
+    _abortRun();
   }
 
-  /// Aborts the current attempt so the retry loop reissues from the bytes
-  /// already written. Used for stall recovery — the abort reason is a
-  /// [TransientAbort] (retryable), not an [AbortError].
+  void _abortRun() {
+    _runAbort?.cancel();
+    _attemptAbort?.cancel();
+  }
+
+  /// Aborts the current attempt so the retry loop reissues the request from the
+  /// bytes already written. Used for stall recovery. It only uses up a retry
+  /// when the previous restart brought no progress.
   void restart(String reason) {
     if (_status != ChunkStatus.downloading) return;
-    _abortController?.cancel(TransientAbort('restart: $reason'));
+    _attemptAbort?.cancel(_StallRestart('restart: $reason'));
   }
 
   /// Runs the download. Completes when the chunk finishes, fails permanently,
@@ -225,35 +271,68 @@ class Chunk {
       'end': offset + _length,
     });
 
+    final run = CancelToken();
+    _runAbort = run;
+    _failureCode = null;
+    _failure = null;
+    // High-water mark: a restart from byte 0 only counts as progress once it
+    // gets further than any attempt before it.
+    var furthest = _downloadedBytes;
+    bool madeProgress() {
+      if (_downloadedBytes <= furthest) return false;
+      furthest = _downloadedBytes;
+      return true;
+    }
+
+    var restarted = false;
+
     try {
       await withRetry<void>(
         (attempt) async {
-          await _executeOnce();
+          while (true) {
+            try {
+              return await _executeOnce();
+            } on _StallRestart {
+              final free = madeProgress() || !restarted;
+              if (!free || _status != ChunkStatus.downloading) rethrow;
+              restarted = true;
+              _retries += 1;
+            }
+          }
         },
         RetryOptions(
           maxRetries: _params.global.maxRetries,
           retryDelay: _params.global.retryDelay,
           retryBackoff: _params.global.retryBackoff,
+          signal: run,
+          madeProgress: madeProgress,
           onRetry: (info) {
             _retries += 1;
             _lastError = _toMessage(info.error);
             _params.global.addLog(
               level: DiagnosticLevel.warn,
               code: 'chunk.retry',
-              params: {'id': id, 'attempt': info.attempt, 'message': _lastError, 'delayMs': info.delayMs},
+              params: {
+                'id': id,
+                'attempt': info.attempt,
+                'message': _lastError,
+                'delayMs': info.delayMs,
+              },
             );
           },
         ),
       );
       if (_status == ChunkStatus.downloading) {
-        _params.global.addLog(code: 'chunk.completed', params: {'id': id, 'bytes': _downloadedBytes});
+        _params.global.addLog(
+            code: 'chunk.completed',
+            params: {'id': id, 'bytes': _downloadedBytes});
         _setStatus(ChunkStatus.completed);
       }
     } catch (err) {
-      if (_status == ChunkStatus.paused || _status == ChunkStatus.reassigned) {
-        return;
-      }
-      if (err is RangeNotHonoredError) _failureCode = 'range-not-honored';
+      // pause(), fail() and markReassigned() already set the final status.
+      if (_status != ChunkStatus.downloading) return;
+      _failureCode = _failureCodeOf(err);
+      _failure = err;
       _lastError = _toMessage(err);
       _params.global.addLog(
         level: DiagnosticLevel.error,
@@ -261,21 +340,18 @@ class Chunk {
         params: {'id': id, 'message': _lastError},
       );
       _setStatus(ChunkStatus.failed);
-      _params.emitter.emit(ErrorEvent(
-        downloadId,
-        chunkId: id,
-        error: err is Exception || err is Error ? err : Exception(_lastError),
-        fatal: false,
-      ));
+      _params.emitter.emit(
+          ErrorEvent(downloadId, chunkId: id, error: err, fatal: false));
     }
   }
 
   Future<void> _executeOnce() async {
     final controller = CancelToken();
-    _abortController = controller;
+    _attemptAbort = controller;
 
     // Servers without range support always send the body from byte zero, so
-    // partial progress cannot be resumed — discard it before re-requesting.
+    // partial progress cannot be resumed — discard it before re-requesting,
+    // otherwise start-of-file bytes get written into the middle of the file.
     if (!_params.acceptsRanges && _downloadedBytes > 0) {
       _params.global.addLog(
         level: DiagnosticLevel.warn,
@@ -283,6 +359,10 @@ class Chunk {
         params: {'id': id, 'discarded': _downloadedBytes},
       );
       _downloadedBytes = 0;
+      // The new body may be shorter; don't leave the tail of the old one.
+      if (_length == unknownSizeLength) {
+        await _params.global.io.unlink(_params.targetFilePath);
+      }
     }
 
     // Idle timer: armed only while waiting on the network, so slow disks or
@@ -304,19 +384,23 @@ class Chunk {
     }
 
     try {
-      final rangeStart = offset + _downloadedBytes;
-      final headers = <String, String>{..._params.global.headers};
+      final remoteOffset = _params.remoteOffset ?? offset;
+      final rangeStart = remoteOffset + _downloadedBytes;
+      final headers = <String, String>{
+        // Compressed bytes can't be addressed by offset.
+        'Accept-Encoding': 'identity',
+        ...headersFor(_params.url, _params.originUrl ?? _params.url,
+            _params.global.headers),
+      };
       var rangeSent = false;
       final openEnded = _length == unknownSizeLength;
       if (_params.acceptsRanges) {
         headers['Range'] = openEnded
             ? 'bytes=$rangeStart-'
-            : 'bytes=$rangeStart-${offset + _length - 1}';
+            : 'bytes=$rangeStart-${remoteOffset + _length - 1}';
         rangeSent = true;
-        final validator = _params.etag ?? _params.lastModified;
-        if (validator != null) {
-          headers['If-Range'] = validator;
-        }
+        final validator = rangeValidator(_params.etag, _params.lastModified);
+        if (validator != null) headers['If-Range'] = validator;
       }
       _params.global.addLog(code: 'chunk.fetch.started', params: {
         'id': id,
@@ -324,22 +408,39 @@ class Chunk {
         'range': headers['Range'] ?? 'none',
       });
       armIdle();
-      final res = await _awaitOrAbort(
+      final res = await abortable(
         _params.global.io.fetch(
           _params.url,
           FetchInit(method: 'GET', headers: headers, signal: controller),
         ),
         controller,
+        onLate: releaseBody,
       );
       clearIdle();
       if (!res.ok) {
-        throw HttpStatusError(res.status, res.statusText);
+        releaseBody(res);
+        throw HttpStatusError.from(res);
       }
       // A 200 on a ranged request means the server (or an If-Range mismatch)
       // ignored the range — consuming it would write the whole file at this
-      // chunk's offset. The only safe 200 is an open-ended request from 0.
+      // chunk's offset. The only safe 200 is an open-ended request from 0,
+      // where the full body is byte-identical to what we asked for.
       if (rangeSent && res.status != 206 && !(openEnded && rangeStart == 0)) {
+        releaseBody(res);
         throw RangeNotHonoredError();
+      }
+      final sentFrom = _contentRangeStart(res);
+      if (rangeSent &&
+          res.status == 206 &&
+          sentFrom != null &&
+          sentFrom != rangeStart) {
+        releaseBody(res);
+        throw RangeNotHonoredError();
+      }
+      final encoding = _contentEncoding(res);
+      if (encoding != null && !openEnded) {
+        releaseBody(res);
+        throw ContentEncodedError(res.status, encoding);
       }
       await _consumeBody(res, controller, armIdle, clearIdle);
     } finally {
@@ -347,7 +448,41 @@ class Chunk {
     }
   }
 
+  /// Reads the body to its end and verifies that nothing is missing.
   Future<void> _consumeBody(
+    FetchResponse res,
+    CancelToken signal,
+    void Function() armIdle,
+    void Function() clearIdle,
+  ) async {
+    final startedAt = _downloadedBytes;
+    await _streamBody(res, signal, armIdle, clearIdle);
+    if (_status != ChunkStatus.downloading) return;
+
+    if (_length != unknownSizeLength) {
+      if (_downloadedBytes < _length) {
+        throw IncompleteBodyError(_downloadedBytes, _length);
+      }
+      return;
+    }
+    // Open-ended: the response itself is the only source for the expected size.
+    final received = _downloadedBytes - startedAt;
+    final declared =
+        int.tryParse(res.headers.get('content-length')?.trim() ?? '');
+    if (_contentEncoding(res) == null &&
+        declared != null &&
+        received < declared) {
+      throw IncompleteBodyError(received, declared);
+    }
+    // An empty body writes nothing, but the file must still exist.
+    if (_downloadedBytes == 0) {
+      await _params.global.io.writeFile(_params.targetFilePath, Uint8List(0));
+    }
+    // The size is known now; record it so a resume sees a finished chunk.
+    _length = _downloadedBytes;
+  }
+
+  Future<void> _streamBody(
     FetchResponse res,
     CancelToken signal,
     void Function() armIdle,
@@ -357,7 +492,7 @@ class Chunk {
     if (body == null) {
       // No stream — read whole body. Acceptable fallback for tiny chunks.
       armIdle();
-      final all = await _awaitOrAbort(res.bytes(), signal);
+      final all = await abortable(res.bytes(), signal);
       clearIdle();
       final buf = _clampToRemaining(_asUint8(all));
       if (buf.isNotEmpty) await _writeBytes(buf);
@@ -367,13 +502,14 @@ class Chunk {
     try {
       while (true) {
         armIdle();
-        final has = await _awaitOrAbort(iterator.moveNext(), signal);
+        final has = await abortable(iterator.moveNext(), signal);
         clearIdle();
         if (!has) break;
         final value = iterator.current;
         if (value.isEmpty) continue;
         // Never write past our end: a split may have shrunk `_length` while
-        // this stream was in flight, and a misbehaving server may send more.
+        // this stream was in flight, and a misbehaving server may send more
+        // than the requested range.
         final slice = _clampToRemaining(_asUint8(value));
         if (slice.isNotEmpty) {
           final throttle = _params.throttle;
@@ -383,16 +519,12 @@ class Chunk {
         // Stop once our (possibly shrunk) range is fully written, or when
         // status flipped during an await (pause / reassign).
         if (_downloadedBytes >= _length || _status != ChunkStatus.downloading) {
-          await iterator.cancel();
           return;
         }
       }
     } finally {
-      try {
-        await iterator.cancel();
-      } catch (_) {
-        /* ignore */
-      }
+      // No-op at EOF; otherwise frees the connection without waiting for it.
+      unawaited(Future<void>.sync(() => iterator.cancel()).catchError((_) {}));
     }
   }
 
@@ -467,21 +599,31 @@ class Chunk {
   }
 }
 
-/// Completes with [future], or throws [token]'s reason if it cancels first.
-Future<T> _awaitOrAbort<T>(Future<T> future, CancelToken token) {
-  if (token.isCancelled) return Future<T>.error(token.reason);
-  final completer = Completer<T>();
-  final dispose = token.onCancel(() {
-    if (!completer.isCompleted) completer.completeError(token.reason);
-  });
-  future.then((v) {
-    dispose();
-    if (!completer.isCompleted) completer.complete(v);
-  }, onError: (Object e, StackTrace st) {
-    dispose();
-    if (!completer.isCompleted) completer.completeError(e, st);
-  });
-  return completer.future;
+/// Validator for `If-Range`. Weak ETags are not allowed there (RFC 9110
+/// §13.1.5) — a server would answer every ranged request with the full body.
+String? rangeValidator(String? etag, String? lastModified) =>
+    etag != null && !etag.startsWith('W/') ? etag : lastModified;
+
+/// First byte position a 206 claims to contain, when it says so.
+int? _contentRangeStart(FetchResponse res) {
+  final match = RegExp(r'^\s*bytes\s+(\d+)-', caseSensitive: false)
+      .firstMatch(res.headers.get('content-range') ?? '');
+  return match == null ? null : int.tryParse(match.group(1)!);
+}
+
+String? _contentEncoding(FetchResponse res) {
+  final encoding =
+      res.headers.get('content-encoding')?.trim().toLowerCase() ?? '';
+  return encoding.isEmpty || encoding == 'identity' ? null : encoding;
+}
+
+String? _failureCodeOf(Object err) {
+  if (err is RangeNotHonoredError) return failureRangeNotHonored;
+  if (err is ContentEncodedError) return failureContentEncoded;
+  if (err is HttpStatusError && _linkRejectedStatus.contains(err.status)) {
+    return failureLinkRejected;
+  }
+  return null;
 }
 
 Uint8List _asUint8(List<int> data) =>

@@ -15,18 +15,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install dependencies
-        run: npm install
-        working-directory: apps/cli
-
-      - name: Build
-        run: npm run build
-        working-directory: apps/cli
-
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
           registry-url: 'https://registry.npmjs.org'
+
+      - name: Install dependencies
+        run: npm install
+
+      # Checked against the core in this commit. Publish that version first.
+      - name: Build core
+        run: npm run build
+        working-directory: apps/downloadx
+
+      - name: Check
+        run: npm run lint && npm run typecheck && npm test
+        working-directory: apps/cli
 
       - name: Publish
         run: npm publish --access public

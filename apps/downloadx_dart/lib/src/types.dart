@@ -5,7 +5,10 @@
 /// real disk (the default [NativeIo]), an in-memory mock, or a custom backend.
 library;
 
+import 'dart:convert';
+
 import 'io.dart';
+import 'request.dart';
 
 // ---------------------------------------------------------------------------
 // Enums
@@ -268,6 +271,31 @@ class DownloadOptions {
     this.description,
     this.metadata,
   });
+
+  /// The options that were set, as JSON. Header values are redacted, so the
+  /// result is safe to log.
+  @override
+  String toString() {
+    final headers = this.headers;
+    final values = {
+      'filename': filename,
+      'targetPath': targetPath,
+      'chunkMode': chunkMode?.name,
+      'targetChunkCount': targetChunkCount,
+      'speedLimit': speedLimit,
+      'minChunkSize': minChunkSize,
+      'journal': journal,
+      'maxRetries': maxRetries,
+      'retryDelay': retryDelay,
+      'retryBackoff': retryBackoff,
+      'headers': headers == null ? null : redactHeaders(headers),
+      'id': id,
+      'autoStart': autoStart,
+      'description': description,
+      'metadata': metadata,
+    }..removeWhere((_, value) => value == null);
+    return jsonEncode(values);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -325,6 +353,9 @@ class ChunkSnapshot {
   /// HLS segment: segment duration in seconds (from #EXTINF), for ETA.
   num? durationSec;
 
+  /// HLS segment: start of its byte range inside [uri] (#EXT-X-BYTERANGE).
+  int? remoteOffset;
+
   /// Creates a [ChunkSnapshot].
   ChunkSnapshot({
     required this.id,
@@ -339,6 +370,7 @@ class ChunkSnapshot {
     this.targetFilePath,
     this.uri,
     this.durationSec,
+    this.remoteOffset,
   });
 
   /// Serialises this snapshot to a JSON-compatible map.
@@ -357,6 +389,7 @@ class ChunkSnapshot {
     if (targetFilePath != null) m['targetFilePath'] = targetFilePath;
     if (uri != null) m['uri'] = uri;
     if (durationSec != null) m['durationSec'] = durationSec;
+    if (remoteOffset != null) m['remoteOffset'] = remoteOffset;
     return m;
   }
 
@@ -374,6 +407,7 @@ class ChunkSnapshot {
         targetFilePath: j['targetFilePath'] as String?,
         uri: j['uri'] as String?,
         durationSec: j['durationSec'] as num?,
+        remoteOffset: (j['remoteOffset'] as num?)?.toInt(),
       );
 }
 
@@ -419,11 +453,12 @@ class ProbeResult {
     required this.isHls,
   });
 
-  /// Returns a copy with the given fields overridden.
-  ProbeResult copyWith({bool? acceptsRanges}) => ProbeResult(
+  /// Returns a copy with the given fields overridden. [unknownSize] drops the
+  /// total size.
+  ProbeResult copyWith({bool? acceptsRanges, bool unknownSize = false}) => ProbeResult(
         url: url,
         finalUrl: finalUrl,
-        totalSize: totalSize,
+        totalSize: unknownSize ? null : totalSize,
         acceptsRanges: acceptsRanges ?? this.acceptsRanges,
         etag: etag,
         lastModified: lastModified,
@@ -441,8 +476,8 @@ class MetaFile {
   /// Unique download identifier.
   final String id;
 
-  /// Original request URL.
-  final String url;
+  /// Request URL.
+  String url;
 
   /// Final URL after redirects (filled after probe).
   String? finalUrl;
@@ -501,6 +536,14 @@ class MetaFile {
   /// Whether the NDJSON journal is enabled for this download, or null (manager default).
   bool? journal;
 
+  /// Per-download chunking strategy, or null (manager default).
+  ChunkMode? chunkMode;
+
+  /// Per-download retry overrides, or null (manager default).
+  int? maxRetries;
+  int? retryDelay;
+  num? retryBackoff;
+
   /// Whether the resolved resource is an HLS playlist. Persisted so resume can
   /// reconstruct segment chunks without re-probing.
   bool isHls;
@@ -538,6 +581,10 @@ class MetaFile {
     required this.targetPath,
     required this.minChunkSize,
     required this.journal,
+    this.chunkMode,
+    this.maxRetries,
+    this.retryDelay,
+    this.retryBackoff,
     this.isHls = false,
     this.description,
     this.metadata,
@@ -568,6 +615,10 @@ class MetaFile {
         'targetPath': targetPath,
         'minChunkSize': minChunkSize,
         'journal': journal,
+        'chunkMode': chunkMode?.name,
+        'maxRetries': maxRetries,
+        'retryDelay': retryDelay,
+        'retryBackoff': retryBackoff,
         'isHls': isHls,
         'description': description,
         'metadata': metadata,

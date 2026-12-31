@@ -1,115 +1,158 @@
 import { spawn } from 'node:child_process';
-import { unlink } from 'node:fs/promises';
+import { closeSync, mkdirSync, openSync, readFileSync, realpathSync } from 'node:fs';
 import { connect } from 'node:net';
 
 import {
-  SOCKET_PATH,
-  IPC_DELIMITER,
-  DAEMON_STARTUP_TIMEOUT_MS,
   DAEMON_STARTUP_POLL_MS,
+  DAEMON_STARTUP_TIMEOUT_MS,
+  DATA_DIR,
   IPC_REQUEST_TIMEOUT_MS,
+  LOG_FILE,
+  SOCKET_PATH,
+  VERSION,
 } from '../constants.ts';
-import type { IpcRequest, IpcResponse, IpcEvent } from '../ipc.ts';
+import {
+  readMessages,
+  writeMessage,
+  type CommandName,
+  type Commands,
+  type DaemonInfo,
+  type IpcEvent,
+  type IpcResponse,
+} from '../ipc.ts';
+import { DxError } from '../shared/errors.ts';
 
-function canConnect(): Promise<boolean> {
-  return new Promise((resolve) => {
-    const s = connect(SOCKET_PATH);
-    s.once('connect', () => {
-      s.destroy();
-      resolve(true);
-    });
-    s.once('error', () => resolve(false));
-  });
+/** Requests that legitimately take as long as the network does. */
+const UNBOUNDED: ReadonlySet<CommandName> = new Set(['wait', 'probe']);
+const SLOW: ReadonlySet<CommandName> = new Set(['pause', 'cancel', 'clear', 'restart', 'shutdown']);
+
+function delay(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
 }
 
-async function waitForDaemon(): Promise<void> {
-  const deadline = Date.now() + DAEMON_STARTUP_TIMEOUT_MS;
-  while (Date.now() < deadline) {
-    if (await canConnect()) return;
-    await new Promise((r) => setTimeout(r, DAEMON_STARTUP_POLL_MS));
-  }
-  throw new Error(
-    `Daemon did not start within ${DAEMON_STARTUP_TIMEOUT_MS / 1000}s. Check logs: ~/.local/share/downloadx/daemon.log`,
-  );
-}
-
-export async function ensureDaemon(): Promise<void> {
-  if (await canConnect()) return;
-  await unlink(SOCKET_PATH).catch(() => undefined);
-
-  // process.execPath = real binary path in compiled mode, bun path in script mode
-  const isBinary = !process.argv[1]?.endsWith('.ts') && !process.argv[1]?.endsWith('.js');
-  const spawnArgs = isBinary ? ['--daemon'] : [process.argv[1]!, '--daemon'];
-  const child = spawn(process.execPath, spawnArgs, {
-    detached: true,
-    stdio: ['ignore', 'ignore', 'ignore'],
-  });
-  child.unref();
-  await waitForDaemon();
-}
-
-export function sendRequest<T = unknown>(req: IpcRequest): Promise<T> {
+export function request<K extends CommandName>(
+  cmd: K,
+  params: Commands[K]['req'],
+): Promise<Commands[K]['res']> {
   return new Promise((resolve, reject) => {
     const socket = connect(SOCKET_PATH);
-    let buffer = '';
-
-    const timer = setTimeout(() => {
-      socket.destroy();
-      reject(new Error('Daemon did not respond in time'));
-    }, IPC_REQUEST_TIMEOUT_MS);
-
-    const done = (fn: () => void) => {
+    const limit = SLOW.has(cmd) ? 6 * IPC_REQUEST_TIMEOUT_MS : IPC_REQUEST_TIMEOUT_MS;
+    const timer = UNBOUNDED.has(cmd)
+      ? undefined
+      : setTimeout(() => {
+          finish(() => reject(new DxError('error', 'The daemon did not answer', `See ${LOG_FILE}`)));
+        }, limit);
+    const finish = (settle: () => void): void => {
       clearTimeout(timer);
+      settle();
       socket.destroy();
-      fn();
     };
-
-    socket.on('connect', () => {
-      socket.write(JSON.stringify(req) + IPC_DELIMITER);
+    socket.on('connect', () => writeMessage(socket, { cmd, ...params }));
+    socket.on('error', (err) => finish(() => reject(err)));
+    socket.on('close', () => {
+      finish(() => reject(new DxError('error', 'The daemon closed the connection', `See ${LOG_FILE}`)));
     });
-
-    socket.on('data', (chunk) => {
-      buffer += chunk.toString();
-      const lines = buffer.split(IPC_DELIMITER);
-      buffer = lines.pop() ?? '';
-
-      for (const line of lines) {
-        if (!line.trim()) continue;
-        const msg = JSON.parse(line) as IpcResponse<T>;
-        if (msg.ok) done(() => resolve(msg.data));
-        else done(() => reject(new Error(msg.error)));
-        return;
-      }
+    readMessages(socket, (line) => {
+      const msg = JSON.parse(line) as IpcResponse<Commands[K]['res']>;
+      finish(() => {
+        if (msg.ok) resolve(msg.data);
+        else reject(new DxError(msg.code ?? 'error', msg.error, msg.hint));
+      });
     });
-
-    socket.on('error', (err) => done(() => reject(err)));
   });
 }
 
-export function openWatchStream(
-  onEvent: (event: IpcEvent) => void,
-  onError: (err: Error) => void,
-): () => void {
-  const socket = connect(SOCKET_PATH);
-  let buffer = '';
-
-  socket.on('connect', () => {
-    socket.write(JSON.stringify({ cmd: 'watch' } satisfies IpcRequest) + IPC_DELIMITER);
-  });
-
-  socket.on('data', (chunk) => {
-    buffer += chunk.toString();
-    const lines = buffer.split(IPC_DELIMITER);
-    buffer = lines.pop() ?? '';
-
-    for (const line of lines) {
-      if (!line.trim()) continue;
-      const msg = JSON.parse(line) as IpcResponse | IpcEvent;
-      if ('event' in msg) onEvent(msg as IpcEvent);
+/** Describes the running daemon; null when there is none. */
+export async function findDaemon(): Promise<DaemonInfo | null> {
+  try {
+    return await request('ping', {});
+  } catch (err) {
+    // Versions before 0.4 don't know `ping`, but they do answer.
+    if (err instanceof DxError && err.message.startsWith('Unknown command')) {
+      return { version: 'older than 0.4.0' } as DaemonInfo;
     }
+    if (err instanceof DxError) throw err;
+    return null;
+  }
+}
+
+/** Starts the process; the result tells whether it has already failed. */
+function spawnDaemon(): () => boolean {
+  mkdirSync(DATA_DIR, { recursive: true });
+  // A compiled binary is its own script. Otherwise argv[1] may be the symlink
+  // npm puts on the PATH, which has no extension.
+  const isCompiled = /\$bunfs|~BUN/.test(import.meta.url);
+  const script = isCompiled ? [] : [realpathSync(process.argv[1] ?? '')];
+  const logFd = openSync(LOG_FILE, 'a');
+  // Not the caller's directory: that would keep it busy for unmounting.
+  let failed = false;
+  const child = spawn(process.execPath, [...script, '--daemon'], {
+    cwd: DATA_DIR,
+    env: { ...process.env, ...(process.env['WORKING_DIR'] ? { WORKING_DIR: DATA_DIR } : {}) },
+    detached: true,
+    stdio: ['ignore', 'ignore', logFd],
   });
+  // Code 0 means that a daemon started by another command won.
+  child.once('exit', (code) => (failed = code !== 0));
+  child.once('error', () => (failed = true));
+  child.unref();
+  closeSync(logFd);
+  return () => failed;
+}
 
-  socket.on('error', onError);
+function lastLogLine(): string {
+  const line = readFileSync(LOG_FILE, 'utf8').trimEnd().split('\n').at(-1) ?? '';
+  return line.replace(/^\[[^\]]*\] (?:Daemon failed to start: )?/, '');
+}
 
-  return () => socket.destroy();
+/** Ends the daemon and returns once it no longer answers. */
+export async function stopDaemon(): Promise<number> {
+  // Versions before 0.4 answer with null, before they have ended.
+  const result = (await request('shutdown', {})) as Commands['shutdown']['res'] | null;
+  const deadline = Date.now() + DAEMON_STARTUP_TIMEOUT_MS;
+  while (Date.now() < deadline && (await findDaemon().catch(() => null)) !== null) {
+    await delay(DAEMON_STARTUP_POLL_MS);
+  }
+  return result?.unfinished ?? 0;
+}
+
+/** Makes sure a daemon of this version is running, starting one if needed. */
+export async function ensureDaemon(): Promise<DaemonInfo> {
+  const running = await findDaemon();
+  if (running?.version === VERSION) return running;
+  if (running !== null) {
+    if (running.active !== 0) {
+      throw new DxError(
+        'daemon_mismatch',
+        `The background process has version ${running.version}, this is ${VERSION}`,
+        "Run 'downloadx stop', then 'downloadx resume --all' to continue the downloads",
+      );
+    }
+    await stopDaemon();
+  }
+  const hasFailed = spawnDaemon();
+  const deadline = Date.now() + DAEMON_STARTUP_TIMEOUT_MS;
+  while (Date.now() < deadline && !hasFailed()) {
+    await delay(DAEMON_STARTUP_POLL_MS);
+    const info = await findDaemon();
+    if (info !== null) return info;
+  }
+  const reason = hasFailed() ? `: ${lastLogLine()}` : '';
+  throw new DxError('error', `The background process did not start${reason}`, `See ${LOG_FILE}`);
+}
+
+/** Streams events until the daemon goes away; the result closes the stream. */
+export function openWatchStream(onEvent: (event: IpcEvent) => void, onEnd: () => void): () => void {
+  const socket = connect(SOCKET_PATH);
+  socket.on('connect', () => writeMessage(socket, { cmd: 'watch' }));
+  socket.on('error', () => undefined);
+  socket.on('close', onEnd);
+  readMessages(socket, (line) => {
+    const msg = JSON.parse(line) as IpcResponse | IpcEvent;
+    if ('event' in msg) onEvent(msg);
+  });
+  return () => {
+    socket.off('close', onEnd);
+    socket.destroy();
+  };
 }

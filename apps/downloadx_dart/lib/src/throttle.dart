@@ -75,7 +75,8 @@ class Throttle {
     if (_disposed) return Future.error(StateError('Throttle disposed'));
 
     _refill();
-    if (_tokens >= bytes) {
+    // Queued callers go first, otherwise small requests could starve a big one.
+    if (_queue.isEmpty && _tokens >= bytes) {
       _tokens -= bytes;
       return Future.value();
     }
@@ -113,8 +114,12 @@ class Throttle {
     final now = _now();
     final elapsed = now - _lastRefillAt;
     if (elapsed <= 0) return;
+    // A request larger than one second of bandwidth must be able to save up
+    // more than `capacity` tokens, or it would wait forever.
+    final head = _queue.isEmpty ? 0 : _queue.first.need;
+    final ceiling = head > _capacity ? head : _capacity;
     final next = _tokens + (elapsed * _capacity) / 1000;
-    _tokens = next < _capacity ? next : _capacity.toDouble();
+    _tokens = next < ceiling ? next : ceiling.toDouble();
     _lastRefillAt = now;
   }
 

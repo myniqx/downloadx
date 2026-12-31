@@ -72,6 +72,8 @@ class _MockContext implements DlxContext {
   @override
   int get minChunkSize => _base.minChunkSize;
   @override
+  ChunkMode get chunkMode => _base.chunkMode;
+  @override
   bool get journal => _base.journal;
   @override
   Throttle get sharedThrottle => _base.sharedThrottle;

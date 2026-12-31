@@ -1,5 +1,5 @@
 import { Throttle } from '../../src/throttle.js';
-import type { DownloadXConfig, GlobalConfig, InjectedFunctions } from '../../src/types.js';
+import type { DlxContext, DownloadXConfig, InjectedFunctions } from '../../src/types.js';
 import { MockFetch } from './mockFetch.js';
 import { MockFs } from './mockFs.js';
 
@@ -8,7 +8,7 @@ export interface TestHarness {
   fetch: MockFetch;
   io: InjectedFunctions;
   config: DownloadXConfig;
-  global: GlobalConfig;
+  global: DlxContext;
 }
 
 export interface HarnessOverrides {
@@ -30,11 +30,12 @@ export interface HarnessOverrides {
 export function makeHarness(overrides: HarnessOverrides = {}): TestHarness {
   const fs = new MockFs();
   const fetch = new MockFetch();
-  const io: InjectedFunctions = {
-    fetch: fetch.fetch,
-    ...fs,
-    get concatSegments() { return fs.concatSegments; },
-  };
+  const io = Object.assign({ fetch: fetch.fetch }, fs) as unknown as InjectedFunctions;
+  // Live, so a test can install or remove the hook after the harness is built.
+  Object.defineProperty(io, 'concatSegments', {
+    enumerable: true,
+    get: () => fs.concatSegments,
+  });
   const config: DownloadXConfig = {
     io,
     targetPath: overrides.targetPath ?? '/dl',
@@ -51,7 +52,7 @@ export function makeHarness(overrides: HarnessOverrides = {}): TestHarness {
     ...(overrides.headers !== undefined ? { headers: overrides.headers } : {}),
     ...(overrides.journal !== undefined ? { journal: overrides.journal } : {}),
   };
-  const global: GlobalConfig = {
+  const global: DlxContext = {
     io,
     targetPath: overrides.targetPath ?? '/dl',
     cachePath: overrides.cachePath ?? '/dl',
@@ -59,6 +60,7 @@ export function makeHarness(overrides: HarnessOverrides = {}): TestHarness {
     speedLimit: overrides.speedLimit ?? 0,
     targetChunkCount: overrides.targetChunkCount ?? 4,
     minChunkSize: overrides.minChunkSize ?? 16,
+    chunkMode: 'auto',
     maxRetries: overrides.maxRetries ?? 2,
     retryDelay: overrides.retryDelay ?? 5,
     retryBackoff: overrides.retryBackoff ?? 1,
@@ -68,6 +70,7 @@ export function makeHarness(overrides: HarnessOverrides = {}): TestHarness {
     journal: overrides.journal ?? false,
     sharedThrottle: new Throttle(overrides.speedLimit ?? 0),
     addLog: () => undefined,
+    addUrl: async () => undefined,
   };
   return { fs, fetch, io, config, global };
 }

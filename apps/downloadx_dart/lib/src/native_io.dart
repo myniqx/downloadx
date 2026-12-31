@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -160,6 +161,12 @@ class NativeIo extends DownloadxIo {
       };
 
   @override
+  Future<void> Function(String from, String to)? get copyFile =>
+      (String from, String to) async {
+        await File(from).copy(to);
+      };
+
+  @override
   Future<int> Function(String path)? get fileSize =>
       (String path) async => File(path).length();
 }
@@ -208,6 +215,6 @@ class _NativeResponse implements FetchResponse {
   @override
   Future<String> text() async {
     final b = await bytes();
-    return String.fromCharCodes(b);
+    return utf8.decode(b, allowMalformed: true);
   }
 }

@@ -24,6 +24,11 @@ export const KEY_LOGS = {
   'config.targetPath':        'Target path changed: {old} → {new}{scope}',
   'config.minChunkSize':      'Min chunk size changed: {old} → {new}{scope}',
   'config.journal':           'Journal changed: {old} → {new}{scope}',
+  'config.chunkMode':        'Chunk mode changed: {old} → {new}',
+  'config.maxRetries':       'Max retries changed: {old} → {new}',
+  'config.retryDelay':       'Retry delay changed: {old} → {new}',
+  'config.retryBackoff':     'Retry backoff changed: {old} → {new}',
+  'config.url':               'Address changed: {old} → {new}',
   'config.filename':          'Filename changed: {old} → {new}',
   'config.description':       'Description changed: {old} → {new}',
   'config.metadata':          'Metadata updated: {patch}',
@@ -41,6 +46,11 @@ export const KEY_LOGS = {
   'finalize.size-mismatch':   'Size mismatch — expected {expected} bytes, found {actual}',
   'finalize.completed':       'File finalized: {path}',
 
+  'finalize.renamed':         'Target {wanted} already exists — saved as {filename}',
+
+  'resource.changed':         'Remote file changed — restarting from scratch',
+  'link.refresh':             'Download link was rejected — requesting a fresh one',
+  'encoding.fallback':        'Server compressed the response — restarting as single-chunk download',
   'range.fallback':           'Server ignored Range header — restarting as single-chunk download',
 
   'chunk.no-range-restart':   'Chunk {id} restarting from byte 0 — no range support, discarding {discarded} bytes',

@@ -47,6 +47,6 @@ export class FakeClock {
 export function flushMicrotasks(): Promise<void> {
   return new Promise<void>((resolve) => {
     // Two turns so promise chains created inside the first tick also settle.
-    Promise.resolve().then(() => Promise.resolve().then(resolve));
+    void Promise.resolve().then(() => Promise.resolve().then(resolve));
   });
 }

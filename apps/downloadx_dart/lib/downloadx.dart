@@ -78,7 +78,9 @@ export 'src/retry.dart'
         RetryOptions,
         RetryInfo,
         HttpStatusError,
-        RangeNotHonoredError;
+        RangeNotHonoredError,
+        ContentEncodedError,
+        IncompleteBodyError;
 export 'src/speed_tracker.dart' show SpeedTracker, AggregateSpeed;
 export 'src/throttle.dart' show Throttle;
 export 'src/types.dart';

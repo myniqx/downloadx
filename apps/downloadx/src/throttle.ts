@@ -1,3 +1,5 @@
+import { toAbortError } from './request.js';
+
 /**
  * Token-bucket bandwidth limiter.
  *
@@ -78,7 +80,8 @@ export class Throttle {
     if (this.disposed) return Promise.reject(new Error('Throttle disposed'));
 
     this.refill();
-    if (this.tokens >= bytes) {
+    // Queued callers go first, otherwise small requests could starve a big one.
+    if (this.queue.length === 0 && this.tokens >= bytes) {
       this.tokens -= bytes;
       return Promise.resolve();
     }
@@ -117,7 +120,10 @@ export class Throttle {
     const now = this.now();
     const elapsed = now - this.lastRefillAt;
     if (elapsed <= 0) return;
-    this.tokens = Math.min(this.capacity, this.tokens + (elapsed * this.capacity) / 1000);
+    // A request larger than one second of bandwidth must be able to save up
+    // more than `capacity` tokens, or it would wait forever.
+    const ceiling = Math.max(this.capacity, this.queue[0]?.need ?? 0);
+    this.tokens = Math.min(ceiling, this.tokens + (elapsed * this.capacity) / 1000);
     this.lastRefillAt = now;
   }
 
@@ -146,11 +152,4 @@ export class Throttle {
     const waitMs = Math.max(5, Math.ceil((missing * 1000) / this.capacity));
     this.schedule(waitMs, () => this.drainQueue());
   }
-}
-
-function toAbortError(reason: unknown): Error {
-  if (reason instanceof Error) return reason;
-  const err = new Error('Aborted');
-  err.name = 'AbortError';
-  return err;
 }

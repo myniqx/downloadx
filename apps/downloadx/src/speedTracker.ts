@@ -54,6 +54,8 @@ export class SpeedTracker {
 
   /** Bytes per second measured between the last two samples. */
   get instantSpeed(): number {
+    // A reading older than the window says nothing about the current speed.
+    if (this.lastSampleAt === null || this.now() - this.lastSampleAt > this.windowMs) return 0;
     return this.lastInstantSpeed;
   }
 
@@ -125,6 +127,10 @@ export class AggregateSpeed {
 
   remove(id: string): void {
     this.children.delete(id);
+  }
+
+  clear(): void {
+    this.children.clear();
   }
 
   get totalSpeed(): number {

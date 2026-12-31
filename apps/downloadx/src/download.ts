@@ -1,13 +1,15 @@
 import { Chunk } from './chunk.js';
 import { findSplitCandidate, planChunks } from './chunkScheduler.js';
 import {
-  DEFAULT_CONFIG,
+  PERSIST_EVERY_TICKS,
+  PROGRESS_INTERVAL_MS,
   STALL_RECOVERY_MS,
   TEMP_EXT,
   UNKNOWN_SIZE_LENGTH,
 } from './constants.js';
 import { TypedEventEmitter } from './events.js';
-import { HlsSession } from './hls/session.js';
+import { claimTarget, moveFile, type ClaimedTarget } from './files.js';
+import { HlsSession, planParts, type HlsPart } from './hls/session.js';
 import {
   applyProbeToMeta,
   canResumeAgainst,
@@ -20,11 +22,14 @@ import {
   updateMeta,
   type PersistedLogEntry,
 } from './meta.js';
-import { renderLog } from './key2log.js';
+import { renderLog, type LogCode } from './key2log.js';
 import { probeUrl } from './probe.js';
+import { redactHeaders } from './request.js';
+import { withRetry } from './retry.js';
 import { AggregateSpeed } from './speedTracker.js';
 import { Throttle } from './throttle.js';
 import type {
+  ChunkMode,
   ChunkSnapshot,
   DlxContext,
   DownloadDescription,
@@ -39,9 +44,16 @@ import type {
   ProbeResult,
 } from './types.js';
 
+/** What a run already tried in order to recover from failed chunks. */
+interface RecoveryState {
+  rangeFallbackDone: boolean;
+  resourceRestartDone: boolean;
+  /** Bytes on disk at the last link refresh; -1 before the first one. */
+  refreshedAt: number;
+}
+
 export class Download implements GlobalConfig {
   readonly id: string;
-  readonly url: string;
   readonly emitter = new TypedEventEmitter<DownloadEventMap>();
   readonly options: DownloadOptions;
   private readonly _context: DlxContext;
@@ -58,8 +70,19 @@ export class Download implements GlobalConfig {
   private cancelRequested = false;
   private progressTimer: ReturnType<typeof setInterval> | null = null;
   private startedAt = 0;
+  /** When the last run ended; null while one is transferring. */
+  private endedAt: number | null = null;
   private chunkSeq = 0;
-  private rangeFallbackDone = false;
+  /** Aborts requests of the current run that don't belong to a chunk. */
+  private runAbort: AbortController | null = null;
+  /** A start() that arrived while the previous run was still winding down. */
+  private restartRequested = false;
+  private disposed = false;
+  /** Tail of the save chain; saves never overlap. */
+  private saveChain: Promise<void> = Promise.resolve();
+  /** Save that is waiting for its turn and will pick up all changes so far. */
+  private pendingSave: Promise<void> | null = null;
+  private savedLogCount = 0;
   private readonly stalledSince = new Map<string, number>();
   private readonly _logs: PersistedLogEntry[] = [];
 
@@ -74,9 +97,9 @@ export class Download implements GlobalConfig {
   get speedLimit(): number { return this._meta.speedLimit ?? this._context.speedLimit; }
   get sharedThrottle(): GlobalConfig['sharedThrottle'] { return this._context.sharedThrottle; }
 
-  get maxRetries(): number { return this._context.maxRetries; }
-  get retryDelay(): number { return this._context.retryDelay; }
-  get retryBackoff(): number { return this._context.retryBackoff; }
+  get maxRetries(): number { return this._meta.maxRetries ?? this._context.maxRetries; }
+  get retryDelay(): number { return this._meta.retryDelay ?? this._context.retryDelay; }
+  get retryBackoff(): number { return this._meta.retryBackoff ?? this._context.retryBackoff; }
   get speedSampleWindow(): number { return this._context.speedSampleWindow; }
   get requestTimeout(): number { return this._context.requestTimeout; }
   get headers(): Record<string, string> {
@@ -84,6 +107,9 @@ export class Download implements GlobalConfig {
     return { ...this._context.headers, ...this._meta.headers };
   }
 
+  get chunkMode(): ChunkMode {
+    return this._meta.chunkMode ?? this._context.chunkMode;
+  }
   get targetChunkCount(): number {
     return this._meta.targetChunkCount ?? this._context.targetChunkCount;
   }
@@ -99,6 +125,11 @@ export class Download implements GlobalConfig {
 
   // ---------------------------------------------------------------------------
 
+  /** Where the file comes from; see {@link setUrl}. */
+  get url(): string {
+    return this._meta.url;
+  }
+
   static fromMeta(meta: MetaFile, context: DlxContext, logs: PersistedLogEntry[] = []): Download {
     return new Download(meta.id, meta.url, {}, context, meta, logs);
   }
@@ -112,11 +143,11 @@ export class Download implements GlobalConfig {
     initialLogs: PersistedLogEntry[] = [],
   ) {
     this.id = id;
-    this.url = url;
     this.options = options;
     this._context = context;
     this.throttle = new Throttle(options.speedLimit ?? 0);
     this._logs.push(...initialLogs);
+    this.savedLogCount = initialLogs.length;
     if (initialMeta !== undefined) {
       this._meta = initialMeta;
       if (initialMeta.speedLimit !== null) this.throttle.setCapacity(initialMeta.speedLimit);
@@ -130,9 +161,21 @@ export class Download implements GlobalConfig {
       if (options.minChunkSize !== undefined) this._meta.minChunkSize = options.minChunkSize;
       if (options.journal !== undefined) this._meta.journal = options.journal;
       if (options.description !== undefined) this._meta.description = options.description;
-      if (options.metadata !== undefined) this._meta.metadata = options.metadata;
-      if (options.headers !== undefined) this._meta.headers = options.headers;
-      this.addLog({ code: 'download.created', params: { url, options: JSON.stringify(options) } });
+      if (options.targetChunkCount !== undefined) {
+        this._meta.targetChunkCount = options.targetChunkCount;
+      }
+      if (options.chunkMode !== undefined) this._meta.chunkMode = options.chunkMode;
+      if (options.maxRetries !== undefined) this._meta.maxRetries = options.maxRetries;
+      if (options.retryDelay !== undefined) this._meta.retryDelay = options.retryDelay;
+      if (options.retryBackoff !== undefined) this._meta.retryBackoff = options.retryBackoff;
+      // Copies, so later changes don't leak into the caller's objects.
+      if (options.metadata !== undefined) this._meta.metadata = { ...options.metadata };
+      if (options.headers !== undefined) this._meta.headers = { ...options.headers };
+      const loggable =
+        options.headers === undefined
+          ? options
+          : { ...options, headers: redactHeaders(options.headers) };
+      this.addLog({ code: 'download.created', params: { url, options: JSON.stringify(loggable) } });
     }
     this.emitter.on('chunkLifecycle', (payload) => {
       if (
@@ -205,32 +248,75 @@ export class Download implements GlobalConfig {
     this.journalWrite({ downloadId: this.id, timestamp, level, message });
   }
 
-  /** Start (or resume) the download. Returns a promise that resolves on finish/pause/error. */
+  /** True from start() until the run has fully ended, including pausing. */
+  get isRunning(): boolean {
+    return this.runningPromise !== null;
+  }
+
+  /** True while a pause or cancel is taking effect. */
+  get isStopping(): boolean {
+    return this.isRunning && this.pauseRequested;
+  }
+
+  /** Resolves when the current run (if any) has ended. */
+  whenIdle(): Promise<void> {
+    return this.runningPromise ?? Promise.resolve();
+  }
+
+  /**
+   * Start (or resume) the download. Returns a promise that resolves on
+   * finish/pause/error. Called while a pause is still taking effect, it starts
+   * again as soon as the old run has ended.
+   */
   start(): Promise<void> {
-    if (this._state === 'completed') return Promise.resolve();
+    if (this._state === 'completed' || this.disposed) return Promise.resolve();
 
     if (this.runningPromise !== null) {
-      return this.runningPromise;
+      if (!this.pauseRequested) return this.runningPromise;
+      this.restartRequested = true;
+      return this.runningPromise.then(() =>
+        this.restartRequested || this.isRunning ? this.start() : undefined,
+      );
     }
 
     this.pauseRequested = false;
     this.cancelRequested = false;
+    this.restartRequested = false;
     this._meta.errorMessage = null;
-    this.runningPromise = this.execute().finally(() => {
-      this.runningPromise = null;
+    const { signal } = (this.runAbort = new AbortController());
+    // Set before the run starts: its first events may already call pause().
+    let begin!: () => void;
+    const run = new Promise<void>((resolve, reject) => {
+      begin = () => {
+        this.execute(signal)
+          .finally(() => {
+            this.runningPromise = null;
+          })
+          .then(resolve, reject);
+      };
     });
-    return this.runningPromise;
+    this.runningPromise = run;
+    begin();
+    return run;
   }
 
   pause(): void {
-    if (this._state !== 'downloading' && this._state !== 'probing') return;
+    this.restartRequested = false;
+    if (!this.isRunning) return;
     this.pauseRequested = true;
-    for (const c of this.chunks) c.pause();
+    this.stopRun();
   }
 
   cancel(): void {
+    this.restartRequested = false;
+    if (!this.isRunning) return;
     this.cancelRequested = true;
     this.pauseRequested = true;
+    this.stopRun();
+  }
+
+  private stopRun(): void {
+    this.runAbort?.abort();
     for (const c of this.chunks) c.pause();
   }
 
@@ -239,14 +325,11 @@ export class Download implements GlobalConfig {
    * After clear() the Download object should be considered disposed.
    */
   async clear(): Promise<void> {
+    this.disposed = true;
     this.cancel();
-    if (this.runningPromise) {
-      try {
-        await this.runningPromise;
-      } catch {
-        /* ignore */
-      }
-    }
+    await this.whenIdle().catch(() => undefined);
+    // An unfinished save would bring the files back.
+    await this.saveChain;
     await this.safeUnlink(this.partFilePath);
     await deleteMeta(this.io, {
       dir: this.cachePath,
@@ -255,8 +338,8 @@ export class Download implements GlobalConfig {
     await deleteLog(this.io, { dir: this.cachePath, id: this.id }).catch(() => undefined);
     await this.safeUnlink(this.journalPath());
     // HLS writes segments to {cachePath}/{id}-hls/ — clean up the directory.
-    if (this._probe?.isHls === true || this._meta.isHls === true) {
-      const session = new HlsSession(this.id, this._context);
+    if (this._probe?.isHls === true || this._meta.isHls) {
+      const session = this.hlsSession();
       await session.cleanup(session.segDir());
     }
   }
@@ -268,6 +351,7 @@ export class Download implements GlobalConfig {
     this.throttle.setCapacity(effective);
     this._meta.speedLimit = bytesPerSec;
     this.addLog({ code: 'config.speedLimit', params: { old: old ?? 0, new: bytesPerSec ?? 0, scope: '' } });
+    this.save();
   }
 
   /** Upper bound on live chunks; takes effect on the next split decision. */
@@ -275,6 +359,7 @@ export class Download implements GlobalConfig {
     const old = this._meta.targetChunkCount;
     this._meta.targetChunkCount = n;
     this.addLog({ code: 'config.targetChunkCount', params: { old: old ?? 0, new: n ?? 0, scope: '' } });
+    this.save();
   }
 
   /** Override the target directory for this download's final file. null clears the override. */
@@ -282,6 +367,7 @@ export class Download implements GlobalConfig {
     const old = this._meta.targetPath;
     this._meta.targetPath = path;
     this.addLog({ code: 'config.targetPath', params: { old: old ?? '', new: path ?? '', scope: ' (overridden)' } });
+    this.save();
   }
 
   /** Minimum bytes remaining before a chunk can be split; takes effect on the next split decision. */
@@ -289,6 +375,7 @@ export class Download implements GlobalConfig {
     const old = this._meta.minChunkSize;
     this._meta.minChunkSize = bytes;
     this.addLog({ code: 'config.minChunkSize', params: { old: old ?? 0, new: bytes ?? 0, scope: '' } });
+    this.save();
   }
 
   /** Toggle NDJSON journal writing; takes effect on the next diagnostic event. */
@@ -296,6 +383,55 @@ export class Download implements GlobalConfig {
     const old = this._meta.journal;
     this._meta.journal = enabled;
     this.addLog({ code: 'config.journal', params: { old: String(old ?? false), new: String(enabled ?? false), scope: '' } });
+    this.save();
+  }
+
+  /** Chunking strategy; `single` stops further splits. `null` follows the manager again. */
+  setChunkMode(value: ChunkMode | null): void {
+    const old = this._meta.chunkMode;
+    this._meta.chunkMode = value;
+    this.addLog({ code: 'config.chunkMode', params: { old: old ?? 'global', new: value ?? 'global' } });
+    this.save();
+  }
+
+  /** Retries per request before it fails; takes effect on the next failure. `null` follows the manager again. */
+  setMaxRetries(value: number | null): void {
+    const old = this._meta.maxRetries;
+    this._meta.maxRetries = value;
+    this.addLog({ code: 'config.maxRetries', params: { old: old ?? 'global', new: value ?? 'global' } });
+    this.save();
+  }
+
+  /** Base delay (ms) between retries; takes effect on the next request. `null` follows the manager again. */
+  setRetryDelay(value: number | null): void {
+    const old = this._meta.retryDelay;
+    this._meta.retryDelay = value;
+    this.addLog({ code: 'config.retryDelay', params: { old: old ?? 'global', new: value ?? 'global' } });
+    this.save();
+  }
+
+  /** Multiplier applied to the delay after every retry. `null` follows the manager again. */
+  setRetryBackoff(value: number | null): void {
+    const old = this._meta.retryBackoff;
+    this._meta.retryBackoff = value;
+    this.addLog({ code: 'config.retryBackoff', params: { old: old ?? 'global', new: value ?? 'global' } });
+    this.save();
+  }
+
+  /**
+   * Continue from another address of the same file, for example when a signed
+   * link has expired. The next `start()` keeps the progress if the server
+   * describes the same file there, and starts over otherwise. Throws while
+   * running and after completion.
+   */
+  setUrl(url: string): void {
+    if (this.isRunning) throw new Error('Pause the download to change its url');
+    if (this._state === 'completed') throw new Error('The download is already complete');
+    const old = this._meta.url;
+    this._meta.url = url;
+    this._meta.finalUrl = null;
+    this.addLog({ code: 'config.url', params: { old, new: url } });
+    this.save();
   }
 
   /** Override the filename. null clears the override (falls back to probe then URL). */
@@ -303,6 +439,7 @@ export class Download implements GlobalConfig {
     const old = this._meta.filename;
     this._meta.filename = name;
     this.addLog({ code: 'config.filename', params: { old: old ?? '', new: name ?? '' } });
+    this.save();
   }
 
   /** Set or clear the free-form description. */
@@ -310,6 +447,7 @@ export class Download implements GlobalConfig {
     const old = this._meta.description;
     this._meta.description = text;
     this.addLog({ code: 'config.description', params: { old: old ?? '', new: text ?? '' } });
+    this.save();
   }
 
   /**
@@ -320,15 +458,17 @@ export class Download implements GlobalConfig {
     if (patch === null) {
       this._meta.metadata = null;
       this.addLog({ code: 'config.metadata', params: { patch: 'cleared' } });
+      this.save();
       return;
     }
-    const current = this._meta.metadata ?? {};
+    const current = { ...this._meta.metadata };
     for (const [k, v] of Object.entries(patch)) {
       if (v === null) delete current[k];
       else current[k] = v;
     }
     this._meta.metadata = Object.keys(current).length > 0 ? current : null;
     this.addLog({ code: 'config.metadata', params: { patch: JSON.stringify(patch) } });
+    this.save();
   }
 
   /**
@@ -340,15 +480,20 @@ export class Download implements GlobalConfig {
     if (patch === null) {
       this._meta.headers = null;
       this.addLog({ code: 'config.headers', params: { patch: 'cleared' } });
+      this.save();
       return;
     }
-    const current = this._meta.headers ?? {};
+    const current = { ...this._meta.headers };
     for (const [k, v] of Object.entries(patch)) {
       if (v === null) delete current[k];
       else current[k] = v;
     }
     this._meta.headers = Object.keys(current).length > 0 ? current : null;
-    this.addLog({ code: 'config.headers', params: { patch: JSON.stringify(patch) } });
+    this.addLog({
+      code: 'config.headers',
+      params: { patch: JSON.stringify(redactHeaders(patch)) },
+    });
+    this.save();
   }
 
   /**
@@ -387,7 +532,7 @@ export class Download implements GlobalConfig {
       const doneSegments = snaps.filter(
         (s) => s.status === 'completed' || s.status === 'reassigned',
       ).length;
-      const elapsed = this.startedAt === 0 ? 0 : Date.now() - this.startedAt;
+      const elapsed = this.elapsedMs;
       return {
         id: this.id,
         url: this.url,
@@ -441,7 +586,7 @@ export class Download implements GlobalConfig {
       percent: total !== null && total > 0 ? Math.round((downloaded / total) * 1000) / 10 : null,
       totalSpeedBps: Math.round(speed),
       etaMs: total !== null && speed > 0 ? Math.round(((total - downloaded) / speed) * 1000) : null,
-      elapsedMs: this.startedAt === 0 ? 0 : Date.now() - this.startedAt,
+      elapsedMs: this.elapsedMs,
       activeChunks: snaps.filter((s) => s.status === 'downloading').length,
       totalChunks: snaps.length,
       chunks: live.map((s) => ({
@@ -480,7 +625,7 @@ export class Download implements GlobalConfig {
       const chunkPct =
         c.length > 0 && c.length !== Number.MAX_SAFE_INTEGER
           ? `${Math.round((c.downloadedBytes / c.length) * 100)}%`
-          : `${formatBytes(c.downloadedBytes)}`;
+          : formatBytes(c.downloadedBytes);
       const retries = c.retries > 0 ? `, retries ${c.retries}` : '';
       lines.push(`  ${c.id}: ${c.status}/${c.quality} ${chunkPct}${retries}`);
     }
@@ -490,51 +635,25 @@ export class Download implements GlobalConfig {
     return lines.join('\n');
   }
 
-  private async execute(): Promise<void> {
+  private async execute(signal: AbortSignal): Promise<void> {
     try {
-      if (this._probe === null) {
-        this.setState('probing');
-        this.addLog({ code: 'probe.started', params: { url: this.url } });
-        let probe: ProbeResult;
-        try {
-          probe = await probeUrl({
-            fetch: this.io.fetch,
-            url: this.url,
-            headers: this.headers,
-            ...(this._meta.filename !== null ? { filenameHint: this._meta.filename } : {}),
-          });
-        } catch (err) {
-          this.addLog({ level: 'error', code: 'probe.error', params: { message: err instanceof Error ? err.message : String(err) } });
-          throw err;
-        }
-        this._probe = probe;
-        this.addLog({
-          code: 'probe.completed',
-          params: {
-            size: probe.totalSize ?? -1,
-            ranges: probe.acceptsRanges ? 'yes' : 'no',
-            filename: probe.filename ?? '',
-          },
-        });
-      }
+      this.setState('probing');
+      let probe = await this.runProbe(signal);
+      // Keep the last good probe if this one was interrupted.
+      this._probe = probe;
+      if (await this.settleIfStopped()) return;
 
-      if (this._probe.isHls) {
-        await this.runHls();
+      if (probe.isHls) {
+        await this.runHls(signal);
         return;
       }
 
       await this.ensureTargetDirs();
-      await this.loadOrInitMeta();
+      await this.prepareChunks(probe);
+      if (await this.settleIfStopped()) return;
 
-      if (this.cancelRequested) {
-        this.setState('cancelled');
-        return;
-      }
-
-      if (this.chunks.length === 0) this.instantiateChunksFromMeta();
-      // Zero-byte downloads: ensure the .part file exists so rename() has
-      // something to move on finalize, then short-circuit.
-      if (this._probe?.totalSize === 0) {
+      if (probe.totalSize === 0) {
+        // Nothing to request, but finalize needs a file to move.
         await this.io.writeFile(this.partFilePath, new Uint8Array(0));
         await this.finalize();
         return;
@@ -545,72 +664,142 @@ export class Download implements GlobalConfig {
       }
 
       this.setState('downloading');
-      this.startedAt = Date.now();
-
-      for (; ;) {
+      const recovery: RecoveryState = {
+        rangeFallbackDone: false,
+        resourceRestartDone: false,
+        refreshedAt: -1,
+      };
+      for (;;) {
         await this.alloc();
-        this.startProgressTimer();
         await this.driveChunks();
-        this.stopProgressTimer();
-
-        if (this.cancelRequested || this.pauseRequested) break;
-
-        // Server ignored our Range header (200 instead of 206): chunked
-        // bytes would be garbage, so restart once as a single full-body
-        // download with range support disabled.
-        const rangeNotHonored = this.chunks.some(
-          (c) => c.status === 'failed' && c.failureCode === 'range-not-honored',
-        );
-        if (rangeNotHonored && !this.rangeFallbackDone && this._probe !== null) {
-          this.rangeFallbackDone = true;
-          this.addLog({ level: 'warn', code: 'range.fallback' });
-          this._probe = { ...this._probe, acceptsRanges: false };
-          this.chunks = [];
-          this._meta.chunks = [];
-          await this.safeUnlink(this.partFilePath);
-          await this.loadOrInitMeta(true);
-          this.instantiateChunksFromMeta();
-          continue;
-        }
-        break;
+        if (await this.settleIfStopped()) return;
+        const failed = this.chunks.find((c) => c.status === 'failed');
+        if (failed === undefined) break;
+        const recovered = await this.recover(probe, recovery, signal);
+        if (await this.settleIfStopped()) return;
+        if (recovered === null) throw failureOf(failed);
+        probe = recovered;
       }
-
-      if (this.cancelRequested) {
-        this.setState('cancelled');
-        await this.persistCurrentMeta();
-        return;
-      }
-      if (this.pauseRequested) {
-        this.setState('paused');
-        await this.persistCurrentMeta();
-        return;
-      }
-      if (this.isAllComplete()) {
-        await this.finalize();
-        return;
-      }
-      // Any chunk failed permanently → mark error.
-      const failed = this.chunks.find((c) => c.status === 'failed');
-      if (failed) {
-        this.setState('error');
-        await this.persistCurrentMeta();
-        return;
-      }
-      // Shouldn't happen, but be defensive.
-      this.setState('paused');
-      await this.persistCurrentMeta();
+      await this.finalize();
     } catch (err) {
+      if (await this.settleIfStopped()) return;
+      await this.failWith(err instanceof Error ? err : new Error(String(err)));
+    } finally {
       this.stopProgressTimer();
-      const error = err instanceof Error ? err : new Error(String(err));
-      this.setState('error');
-      this._meta.errorMessage = error.message;
-      this.emitter.emit('error', {
-        downloadId: this.id,
-        error,
-        fatal: true,
-      });
-      await this.persistCurrentMeta().catch(() => undefined);
+      this.aggregate.clear();
+      this.endedAt = Date.now();
     }
+  }
+
+  /** Handles a pause or cancel request. Returns true when the run must end. */
+  private async settleIfStopped(): Promise<boolean> {
+    if (!this.pauseRequested && !this.cancelRequested) return false;
+    this.stopProgressTimer();
+    this.setState(this.cancelRequested ? 'cancelled' : 'paused');
+    await this.persist().catch(() => undefined);
+    return true;
+  }
+
+  private async failWith(error: Error): Promise<void> {
+    this.stopProgressTimer();
+    this._meta.errorMessage = error.message;
+    this.setState('error');
+    this.emitter.emit('error', { downloadId: this.id, error, fatal: true });
+    await this.persist().catch(() => undefined);
+  }
+
+  private async runProbe(signal: AbortSignal): Promise<ProbeResult> {
+    this.addLog({ code: 'probe.started', params: { url: this.url } });
+    try {
+      const probe = await withRetry(
+        () =>
+          probeUrl({
+            fetch: this.io.fetch,
+            url: this.url,
+            headers: this.headers,
+            signal,
+            timeoutMs: this.requestTimeout,
+            ...(this._meta.filename !== null ? { filenameHint: this._meta.filename } : {}),
+          }),
+        {
+          maxRetries: this.maxRetries,
+          retryDelay: this.retryDelay,
+          retryBackoff: this.retryBackoff,
+          signal,
+        },
+      );
+      this.addLog({
+        code: 'probe.completed',
+        params: {
+          size: probe.totalSize ?? -1,
+          ranges: probe.acceptsRanges ? 'yes' : 'no',
+          filename: probe.filename,
+        },
+      });
+      return probe;
+    } catch (err) {
+      if (!signal.aborted) {
+        const message = err instanceof Error ? err.message : String(err);
+        this.addLog({ level: 'error', code: 'probe.error', params: { message } });
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Reacts to failed chunks the download itself can fix. Returns the probe to
+   * continue with, or null when the failure is final.
+   */
+  private async recover(
+    probe: ProbeResult,
+    state: RecoveryState,
+    signal: AbortSignal,
+  ): Promise<ProbeResult | null> {
+    const codes = new Set(
+      this.chunks.filter((c) => c.status === 'failed').map((c) => c.failureCode),
+    );
+
+    if (codes.has('content-encoded')) {
+      // Decoded size is unknown: stream the whole body from the start.
+      this.addLog({ level: 'warn', code: 'encoding.fallback' });
+      return this.adoptProbe({ ...probe, acceptsRanges: false, totalSize: null }, true);
+    }
+
+    if (codes.has('range-not-honored')) {
+      if (!state.resourceRestartDone) {
+        const fresh = await this.runProbe(signal);
+        if (!canResumeAgainst(this._meta, fresh)) {
+          state.resourceRestartDone = true;
+          return this.adoptProbe(fresh, true, 'resource.changed');
+        }
+      }
+      if (state.rangeFallbackDone) return null;
+      state.rangeFallbackDone = true;
+      this.addLog({ level: 'warn', code: 'range.fallback' });
+      return this.adoptProbe({ ...probe, acceptsRanges: false }, true);
+    }
+
+    // A rejected redirect target is often an expired signed URL. Requesting
+    // another one is worth it as long as every round gets further.
+    const refreshable = probe.finalUrl !== this.url && this.downloadedBytes > state.refreshedAt;
+    if (codes.has('link-rejected') && refreshable) {
+      state.refreshedAt = this.downloadedBytes;
+      this.addLog({ level: 'warn', code: 'link.refresh' });
+      return this.adoptProbe(await this.runProbe(signal), false);
+    }
+    return null;
+  }
+
+  private async adoptProbe(
+    probe: ProbeResult,
+    forceFresh: boolean,
+    logCode?: LogCode,
+  ): Promise<ProbeResult> {
+    if (logCode !== undefined) this.addLog({ level: 'warn', code: logCode });
+    this._probe = probe;
+    this._meta.chunks = this.getChunkSnapshots();
+    await this.prepareChunks(probe, forceFresh);
+    return probe;
   }
 
   private async ensureTargetDirs(): Promise<void> {
@@ -621,80 +810,82 @@ export class Download implements GlobalConfig {
   }
 
   /**
-   * Reconciles the in-memory meta with a fresh probe result. If the existing
-   * chunks can be resumed against the probe, they're kept; otherwise the chunk
-   * plan is rebuilt and any leftover part file is discarded.
+   * Builds this run's chunks. Progress from an earlier run is kept only when
+   * the probe describes the same resource and the part file really holds the
+   * recorded bytes; otherwise everything is planned from scratch.
    */
-  private async loadOrInitMeta(forceFresh = false): Promise<void> {
-    if (this._probe === null) throw new Error('Probe missing — unreachable');
-    const locator = { dir: this.cachePath, id: this.id };
-    const hasResumableChunks =
-      !forceFresh &&
-      this._meta.chunks.length > 0 &&
-      canResumeAgainst(this._meta, this._probe);
-
-    if (hasResumableChunks) {
-      applyProbeToMeta(this._meta, this._probe, this._meta.chunks);
-      await persistMeta(this.io, locator, this._meta);
-      return;
-    }
-
-    // Fresh chunks needed — any partial file can't be trusted.
-    if (this._meta.chunks.length > 0) {
+  private async prepareChunks(probe: ProbeResult, forceFresh = false): Promise<void> {
+    const resumable = !forceFresh && (await this.canResume(probe));
+    if (!resumable) {
+      if (!forceFresh && this._meta.chunks.some((c) => c.downloadedBytes > 0)) {
+        this.addLog({ level: 'warn', code: 'resource.changed' });
+      }
       await this.safeUnlink(this.partFilePath);
     }
-    const mode = this.options.chunkMode ?? DEFAULT_CONFIG.chunkMode;
-    const chunkCount =
-      mode === 'single' || !this._probe.acceptsRanges || this._probe.totalSize === null
-        ? 1
-        : (this.options.targetChunkCount ?? this.targetChunkCount);
+    applyProbeToMeta(this._meta, probe, resumable ? this._meta.chunks : this.planSnapshots(probe));
+    this.chunks = this._meta.chunks.map((snap) => this.buildChunk(snap, probe));
+    this.chunkSeq = Math.max(this.chunkSeq, this.chunks.length);
+    await this.persist();
+  }
+
+  private async canResume(probe: ProbeResult): Promise<boolean> {
+    const chunks = this._meta.chunks;
+    if (chunks.length === 0 || chunks.some((c) => c.isSegment === true)) return false;
+    if (!canResumeAgainst(this._meta, probe)) return false;
+    // Several chunks can't be fetched without range requests.
+    if (chunks.length > 1 && !probe.acceptsRanges) return false;
+
+    const written = Math.max(
+      ...chunks.map((c) => (c.downloadedBytes > 0 ? c.offset + c.downloadedBytes : 0)),
+    );
+    if (written === 0) return true;
+    if (!(await this.io.exists(this.partFilePath))) return false;
+    if (this.io.fileSize === undefined) return true;
+    const size = await this.io.fileSize(this.partFilePath).catch(() => 0);
+    return size >= written && (probe.totalSize === null || size <= probe.totalSize);
+  }
+
+  private planSnapshots(probe: ProbeResult): ChunkSnapshot[] {
     // Unknown total size: a single open-ended chunk that streams until EOF.
     const plans =
-      this._probe.totalSize === null
+      probe.totalSize === null
         ? [{ offset: 0, length: UNKNOWN_SIZE_LENGTH, downloadedBytes: 0 }]
         : planChunks({
-          totalSize: this._probe.totalSize,
-          targetChunkCount: chunkCount,
-          minChunkSize: this.minChunkSize,
-        });
-    const snapshots: ChunkSnapshot[] = plans.map((p, i) => ({
+            totalSize: probe.totalSize,
+            targetChunkCount:
+              this.chunkMode === 'single' || !probe.acceptsRanges ? 1 : this.targetChunkCount,
+            minChunkSize: this.minChunkSize,
+          });
+    return plans.map((plan, i) => ({
       id: `${this.id}-c${i}`,
-      offset: p.offset,
-      length: p.length,
-      downloadedBytes: p.downloadedBytes,
+      ...plan,
       status: 'pending',
       quality: 'good',
       retries: 0,
     }));
-    applyProbeToMeta(this._meta, this._probe, snapshots);
-    await persistMeta(this.io, locator, this._meta);
   }
 
-  private instantiateChunksFromMeta(): void {
-    if (this._probe === null) throw new Error('Probe missing — unreachable');
-    const acceptsRanges = this._probe.acceptsRanges;
-    this.chunks = this._meta.chunks.map((snap) => this.buildChunk(snap, acceptsRanges));
-    this.chunkSeq = Math.max(this.chunkSeq, this.chunks.length);
-  }
-
-  private buildChunk(snap: ChunkSnapshot, acceptsRanges: boolean): Chunk {
-    // Segment chunks (HLS) download their own URI into their own file from
-    // byte 0, never split, and don't use Range (optimistic resume restarts).
+  private buildChunk(snap: ChunkSnapshot, probe: ProbeResult): Chunk {
+    // Segment chunks (HLS) download their own URI into their own file and are
+    // never split. Only #EXT-X-BYTERANGE segments need range requests.
     const isSegment = snap.isSegment === true;
     return new Chunk({
       id: snap.id,
       downloadId: this.id,
-      url: isSegment ? (snap.uri ?? this.url) : (this._probe?.finalUrl ?? this.url),
+      url: isSegment ? (snap.uri ?? this.url) : probe.finalUrl,
+      originUrl: this.url,
       targetFilePath: isSegment ? (snap.targetFilePath ?? this.partFilePath) : this.partFilePath,
       offset: snap.offset,
       length: snap.length,
       initialDownloadedBytes: snap.downloadedBytes,
-      acceptsRanges: isSegment ? false : acceptsRanges,
+      acceptsRanges: isSegment ? snap.remoteOffset !== undefined : probe.acceptsRanges,
       ...(isSegment ? { isSegment: true } : {}),
       ...(isSegment && snap.uri !== undefined ? { uri: snap.uri } : {}),
       ...(isSegment && snap.durationSec !== undefined ? { durationSec: snap.durationSec } : {}),
-      etag: this._probe?.etag ?? null,
-      lastModified: this._probe?.lastModified ?? null,
+      ...(isSegment && snap.remoteOffset !== undefined ? { remoteOffset: snap.remoteOffset } : {}),
+      // The probe's validators describe the playlist, not its segments.
+      etag: isSegment ? null : probe.etag,
+      lastModified: isSegment ? null : probe.lastModified,
       global: this,
       emitter: this.emitter,
       throttle: async (bytes, signal) => {
@@ -705,113 +896,100 @@ export class Download implements GlobalConfig {
     });
   }
 
+  /** Runs all unfinished chunks; returns once none is running any more. */
   private async driveChunks(): Promise<void> {
+    if (this.pauseRequested || this.cancelRequested) return;
     const runners = new Map<string, Promise<void>>();
 
     const launch = (chunk: Chunk): void => {
-      if (chunk.status === 'completed') return;
       this.aggregate.add(chunk.id, chunk.speedTracker);
-      const p = chunk.run();
-      runners.set(chunk.id, p);
+      runners.set(chunk.id, chunk.run());
     };
 
-    // HLS segment downloads can have hundreds of chunks; cap how many run at
-    // once so we don't fire one request per segment. The cap is the configured
-    // target chunk count. Normal (non-segment) downloads keep their existing
-    // behaviour — every planned chunk launches immediately and the dynamic
+    // A playlist can have hundreds of segments, so cap how many run at once.
+    // Normal downloads launch every planned chunk immediately; the dynamic
     // splitter grows them up to targetChunkCount.
-    const segmentMode = this.chunks.some((c) => c.isSegment);
-    const concurrency = segmentMode
-      ? Math.max(1, this.options.targetChunkCount ?? this.targetChunkCount)
-      : Infinity;
-
-    // Launch up to `concurrency` chunks; the rest wait until a slot frees up.
-    // A chunk is launchable when it isn't finished and isn't already running.
-    // (On resume, chunks may be `paused`, not `pending`, so don't filter on
-    // `pending` alone — that would skip resumable chunks.)
+    const segmentMode = this.isSegmentMode;
     const launchPending = (): void => {
+      const concurrency = segmentMode ? Math.max(1, this.targetChunkCount) : Infinity;
       for (const c of this.chunks) {
         if (runners.size >= concurrency) break;
-        if (
-          c.status === 'completed' ||
-          c.status === 'reassigned' ||
-          c.status === 'failed' ||
-          runners.has(c.id)
-        ) {
-          continue;
-        }
-        launch(c);
+        if (c.status === 'pending' && !runners.has(c.id)) launch(c);
       }
     };
+
+    this.startProgressTimer();
     launchPending();
 
     while (runners.size > 0) {
       const entries = Array.from(runners.entries());
-      await Promise.race(entries.map(([id, p]) => p.then(() => id)));
+      await Promise.race(entries.map(([, p]) => p));
       for (const [id, p] of entries) {
-        const settled = await raceSettled(p);
-        if (settled) runners.delete(id);
+        if (await raceSettled(p)) runners.delete(id);
       }
 
       if (this.pauseRequested || this.cancelRequested) {
         await Promise.allSettled(runners.values());
-        runners.clear();
         break;
       }
 
-      const splitAllowed =
-        (this._probe?.acceptsRanges ?? false) &&
-        this._probe?.totalSize !== null &&
-        !this.chunks.some((c) => c.status === 'failed');
-      const candidate = splitAllowed
-        ? findSplitCandidate({
-          activeChunks: this.chunks.filter(
-            (c) => c.status !== 'completed' && c.status !== 'failed' && c.status !== 'reassigned',
-          ),
-          maxChunks: this.options.targetChunkCount ?? this.targetChunkCount,
-          minChunkSize: this.minChunkSize,
-          trigger: 'completed-reassign',
-        })
-        : null;
-      if (candidate !== null) {
-        const newSnap: ChunkSnapshot = {
-          id: `${this.id}-c${this.chunkSeq}`,
-          offset: candidate.newRange.offset,
-          length: candidate.newRange.length,
-          downloadedBytes: 0,
-          status: 'pending',
-          quality: 'good',
-          retries: 0,
-        };
-        this.chunkSeq += 1;
-        const newChunk = this.buildChunk(newSnap, this._probe?.acceptsRanges ?? false);
-        this.chunks.push(newChunk);
-        this.addLog({
-          code: 'chunk.split',
-          params: {
-            source: candidate.chunk.id,
-            id: newChunk.id,
-            offset: candidate.newRange.offset,
-            end: candidate.newRange.offset + candidate.newRange.length,
-            length: candidate.newRange.length,
-          },
-        });
-        this.emitter.emit('chunkSplit', {
-          downloadId: this.id,
-          sourceChunkId: candidate.chunk.id,
-          newChunkId: newChunk.id,
-          splitOffset: candidate.newRange.offset,
-          reason: candidate.reason,
-        });
-        launch(newChunk);
-      }
-
-      // Fill any freed slots with still-pending chunks (segment mode). No-op
-      // for normal downloads, where every chunk launched up front.
+      const added = segmentMode ? null : this.splitChunk();
+      if (added !== null) launch(added);
       launchPending();
 
-      await this.persistCurrentMeta().catch(() => undefined);
+      await this.persist().catch(() => undefined);
     }
+    this.stopProgressTimer();
+  }
+
+  /** Hands half of the slowest chunk's remaining range to a new chunk. */
+  private splitChunk(): Chunk | null {
+    const probe = this._probe;
+    if (probe === null || !probe.acceptsRanges || probe.totalSize === null) return null;
+    if (this.chunkMode === 'single' || this.chunks.some((c) => c.status === 'failed')) return null;
+    const candidate = findSplitCandidate({
+      activeChunks: this.chunks.filter(
+        (c) => c.status !== 'completed' && c.status !== 'failed' && c.status !== 'reassigned',
+      ),
+      maxChunks: this.targetChunkCount,
+      minChunkSize: this.minChunkSize,
+      trigger: 'completed-reassign',
+    });
+    if (candidate === null) return null;
+
+    const { offset, length } = candidate.newRange;
+    const chunk = this.buildChunk(
+      {
+        id: `${this.id}-c${this.chunkSeq}`,
+        offset,
+        length,
+        downloadedBytes: 0,
+        status: 'pending',
+        quality: 'good',
+        retries: 0,
+      },
+      probe,
+    );
+    this.chunkSeq += 1;
+    this.chunks.push(chunk);
+    this.addLog({
+      code: 'chunk.split',
+      params: {
+        source: candidate.chunk.id,
+        id: chunk.id,
+        offset,
+        end: offset + length,
+        length,
+      },
+    });
+    this.emitter.emit('chunkSplit', {
+      downloadId: this.id,
+      sourceChunkId: candidate.chunk.id,
+      newChunkId: chunk.id,
+      splitOffset: offset,
+      reason: candidate.reason,
+    });
+    return chunk;
   }
 
   /**
@@ -821,175 +999,171 @@ export class Download implements GlobalConfig {
    * final output. The playlist is re-resolved every run so resume picks up
    * fresh segment URIs and skips already-downloaded segment files.
    */
-  private async runHls(): Promise<void> {
-    const baseFilename = this.filename;
-    const outputPath = this.targetFilePath;
-    const session = new HlsSession(this.id, this._context);
+  private async runHls(signal: AbortSignal): Promise<void> {
+    const probe = this._probe;
+    if (probe === null) throw new Error('Probe missing — unreachable');
+    const session = this.hlsSession();
+    await this.ensureTargetDirs();
+    const resolution = await session.resolve(this.url, { signal });
+    if (await this.settleIfStopped()) return;
 
-    try {
-      await this.ensureTargetDirs();
-      const resolution = await session.resolve(this.url);
-
-      if (resolution.type === 'multi-stream') {
-        this.addLog({ code: 'hls.multi-stream', params: { count: resolution.streams.length } });
-        await session.registerStreams(resolution.streams, baseFilename, outputPath);
-        this.addLog({ code: 'hls.streams-registered', params: { count: resolution.streams.length } });
-        this.setState('completed');
-        this._meta.completedAt = Date.now();
-        await this.persistCurrentMeta().catch(() => undefined);
-        return;
-      }
-
-      const segments = resolution.playlist.segments;
-      const segDir = session.segDir();
-      await this.io.mkdir(segDir);
-
-      // Plan each segment as an isSegment chunk. Already-downloaded segment
-      // files (present + non-empty) are marked completed so resume skips them.
-      const fileSize = this.io.fileSize;
-      const snapshots: ChunkSnapshot[] = [];
-      for (let i = 0; i < segments.length; i++) {
-        const seg = segments[i]!;
-        const segPath = session.segPath(i);
-        let done = 0;
-        let status: ChunkSnapshot['status'] = 'pending';
-        if (await this.io.exists(segPath)) {
-          const size = fileSize ? await fileSize(segPath).catch(() => 0) : 0;
-          if (size !== null && size > 0) {
-            done = size;
-            status = 'completed';
-          }
-        }
-        snapshots.push({
-          id: `${this.id}-c${i}`,
-          offset: 0,
-          length: status === 'completed' ? done : UNKNOWN_SIZE_LENGTH,
-          downloadedBytes: done,
-          status,
-          quality: 'good',
-          retries: 0,
-          isSegment: true,
-          targetFilePath: segPath,
-          uri: seg.uri,
-          durationSec: seg.durationSec,
-        });
-      }
-
-      const alreadyDone = snapshots.filter((s) => s.status === 'completed').length;
-      this.addLog({
-        code: 'hls.segments-planned',
-        params: { total: segments.length, done: alreadyDone },
+    if (resolution.type === 'multi-stream') {
+      const count = resolution.streams.length;
+      this.addLog({ code: 'hls.multi-stream', params: { count } });
+      await session.registerStreams(resolution.streams, this.filename, this.targetFilePath, {
+        url: this.url,
+        headers: this._meta.headers ?? {},
       });
-      this._meta.isHls = true;
-      if (this._probe !== null) applyProbeToMeta(this._meta, this._probe, snapshots);
-      else this._meta.chunks = snapshots;
-      this.chunkSeq = Math.max(this.chunkSeq, snapshots.length);
-      this.chunks = snapshots.map((snap) => this.buildChunk(snap, false));
-      await this.persistCurrentMeta().catch(() => undefined);
-
-      if (this.cancelRequested) {
-        this.setState('cancelled');
-        await this.persistCurrentMeta().catch(() => undefined);
-        return;
-      }
-
-      this.setState('downloading');
-      this.startedAt = Date.now();
-      this.startProgressTimer();
-      await this.driveChunks();
-      this.stopProgressTimer();
-
-      if (this.cancelRequested) {
-        this.setState('cancelled');
-        await this.persistCurrentMeta().catch(() => undefined);
-        return;
-      }
-      if (this.pauseRequested) {
-        this.setState('paused');
-        await this.persistCurrentMeta().catch(() => undefined);
-        return;
-      }
-      const failed = this.chunks.find((c) => c.status === 'failed');
-      if (failed) {
-        this.setState('error');
-        this._meta.errorMessage = failed.lastError ?? 'segment download failed';
-        await this.persistCurrentMeta().catch(() => undefined);
-        this.emitter.emit('error', {
-          downloadId: this.id,
-          error: new Error(this._meta.errorMessage),
-          fatal: true,
-        });
-        return;
-      }
-
-      // All segments downloaded — concat into the final output and clean up.
-      const segmentPaths = this.chunks.map((_, i) => session.segPath(i));
-      this.addLog({ code: 'hls.concat-started', params: { segments: segmentPaths.length, output: outputPath } });
-      await session.concat(segmentPaths, outputPath);
-      await session.cleanup(segDir);
-      this.addLog({ code: 'hls.concat-completed', params: { output: outputPath } });
-
-      this.setState('completed');
+      this.addLog({ code: 'hls.streams-registered', params: { count } });
       this._meta.completedAt = Date.now();
-      await this.persistCurrentMeta().catch(() => undefined);
-      this.emitter.emit('completed', {
-        downloadId: this.id,
-        filename: this.filename,
-        totalBytes: this.downloadedBytes,
-        durationMs: this.startedAt === 0 ? 0 : Date.now() - this.startedAt,
-      });
-    } catch (err) {
-      this.stopProgressTimer();
-      if (this.cancelRequested) {
-        this.setState('cancelled');
-        await this.persistCurrentMeta().catch(() => undefined);
-        return;
-      }
-      if (this.pauseRequested) {
-        this.setState('paused');
-        await this.persistCurrentMeta().catch(() => undefined);
-        return;
-      }
-      const error = err instanceof Error ? err : new Error(String(err));
-      this.setState('error');
-      this._meta.errorMessage = error.message;
-      this.emitter.emit('error', { downloadId: this.id, error, fatal: true });
-      await this.persistCurrentMeta().catch(() => undefined);
-    } finally {
-      this.stopProgressTimer();
+      this.setState('completed');
+      await this.persist().catch(() => undefined);
+      return;
     }
+
+    await this.io.mkdir(session.segDir());
+    const snapshots = await this.planSegments(session, planParts(resolution.playlist));
+    this.addLog({
+      code: 'hls.segments-planned',
+      params: {
+        total: snapshots.length,
+        done: snapshots.filter((s) => s.status === 'completed').length,
+      },
+    });
+    applyProbeToMeta(this._meta, probe, snapshots);
+    this.chunks = snapshots.map((snap) => this.buildChunk(snap, probe));
+    await this.persist();
+    if (await this.settleIfStopped()) return;
+
+    this.setState('downloading');
+    await this.driveChunks();
+    if (await this.settleIfStopped()) return;
+    const failed = this.chunks.find((c) => c.status === 'failed');
+    if (failed !== undefined) throw failureOf(failed);
+
+    // All segments downloaded — concat into the final output and clean up.
+    const segmentPaths = this.chunks.map((_, i) => session.segPath(i));
+    const target = await this.claimOutput();
+    try {
+      this.addLog({
+        code: 'hls.concat-started',
+        params: { segments: segmentPaths.length, output: target.path },
+      });
+      await session.concat(segmentPaths, target.path);
+    } catch (err) {
+      // Don't leave a truncated video that looks finished.
+      await this.safeUnlink(target.path);
+      throw err;
+    } finally {
+      target.release();
+    }
+    this._meta.filename = target.filename;
+    await session.cleanup(session.segDir());
+    this.addLog({ code: 'hls.concat-completed', params: { output: target.path } });
+    await this.complete();
+  }
+
+  /** One snapshot per part; parts already on disk are marked completed. */
+  private async planSegments(session: HlsSession, parts: HlsPart[]): Promise<ChunkSnapshot[]> {
+    const previous = this._meta.chunks;
+    const samePlaylist = previous.length === parts.length;
+    const snapshots: ChunkSnapshot[] = [];
+    for (const [i, part] of parts.entries()) {
+      const path = session.segPath(i);
+      const before = samePlaylist ? previous[i] : undefined;
+      const done = before !== undefined && (await this.isSegmentDone(before, part, path));
+      if (!done) await this.safeUnlink(path);
+      snapshots.push({
+        id: `${this.id}-c${i}`,
+        offset: 0,
+        length: done ? before.length : (part.byteRange?.length ?? UNKNOWN_SIZE_LENGTH),
+        downloadedBytes: done ? before.downloadedBytes : 0,
+        status: done ? 'completed' : 'pending',
+        quality: 'good',
+        retries: 0,
+        isSegment: true,
+        targetFilePath: path,
+        uri: part.uri,
+        durationSec: part.durationSec,
+        ...(part.byteRange === null ? {} : { remoteOffset: part.byteRange.offset }),
+      });
+    }
+    return snapshots;
+  }
+
+  /** The file alone proves nothing: it may be a partially written segment. */
+  private async isSegmentDone(before: ChunkSnapshot, part: HlsPart, path: string): Promise<boolean> {
+    if (before.isSegment !== true || before.status !== 'completed') return false;
+    // Signed query strings change between runs, the path does not.
+    if (withoutQuery(before.uri ?? '') !== withoutQuery(part.uri)) return false;
+    if (before.remoteOffset !== part.byteRange?.offset) return false;
+    if (!(await this.io.exists(path))) return false;
+    if (this.io.fileSize === undefined) return true;
+    return (await this.io.fileSize(path).catch(() => -1)) === before.downloadedBytes;
   }
 
   private async finalize(): Promise<void> {
-    const expected = this._probe?.totalSize ?? null;
+    const expected = this.totalBytes;
     const fileSize = this.io.fileSize;
     if (expected !== null && expected > 0 && fileSize !== undefined) {
       const actual = await fileSize(this.partFilePath).catch(() => null);
       if (actual !== null && actual !== expected) {
         this.addLog({ level: 'error', code: 'finalize.size-mismatch', params: { expected, actual } });
-        const msg = `size mismatch after download: expected ${expected} bytes, found ${actual}`;
-        this.setState('error');
-        this._meta.errorMessage = msg;
-        this.emitter.emit('error', {
-          downloadId: this.id,
-          error: new Error(msg),
-          fatal: true,
-        });
-        await this.persistCurrentMeta().catch(() => undefined);
-        return;
+        throw new Error(
+          `size mismatch after download: expected ${expected} bytes, found ${actual}`,
+        );
       }
     }
-    await this.io.rename(this.partFilePath, this.targetFilePath);
-    this.addLog({ code: 'finalize.completed', params: { path: this.targetFilePath } });
+    // The target path may have changed since the run started.
+    await this.ensureTargetDirs();
+    const target = await this.claimOutput();
+    try {
+      await moveFile(this.io, this.partFilePath, target.path);
+    } finally {
+      target.release();
+    }
+    this._meta.filename = target.filename;
+    this.addLog({ code: 'finalize.completed', params: { path: target.path } });
+    await this.complete();
+  }
+
+  private async claimOutput(): Promise<ClaimedTarget> {
+    const wanted = this.filename;
+    const target = await claimTarget(this.io, this.targetPath, wanted);
+    if (target.filename !== wanted) {
+      this.addLog({
+        level: 'warn',
+        code: 'finalize.renamed',
+        params: { wanted, filename: target.filename },
+      });
+    }
+    return target;
+  }
+
+  private async complete(): Promise<void> {
+    const bytes = this.downloadedBytes;
+    this.endedAt = Date.now();
+    this._meta.completedAt = this.endedAt;
     this.setState('completed');
-    this._meta.completedAt = Date.now();
-    await this.persistCurrentMeta().catch(() => undefined);
+    this.addLog({
+      code: 'download.completed',
+      params: { bytes, duration: formatDuration(this.elapsedMs) },
+    });
+    await this.persist().catch(() => undefined);
     this.emitter.emit('completed', {
       downloadId: this.id,
       filename: this.filename,
-      totalBytes: this.downloadedBytes,
-      durationMs: this.startedAt === 0 ? 0 : Date.now() - this.startedAt,
+      totalBytes: bytes,
+      durationMs: this.elapsedMs,
     });
+  }
+
+  private hlsSession(): HlsSession {
+    return new HlsSession(this.id, this._context, this);
+  }
+
+  private get elapsedMs(): number {
+    return this.startedAt === 0 ? 0 : (this.endedAt ?? Date.now()) - this.startedAt;
   }
 
   private isAllComplete(): boolean {
@@ -1002,15 +1176,17 @@ export class Download implements GlobalConfig {
     const prev = this._state;
     this._state = next;
     this._meta.state = dehydrateState(next);
+    if (next === 'downloading') {
+      this.startedAt = Date.now();
+      this.endedAt = null;
+    }
     this.emitter.emit('stateChange', {
       downloadId: this.id,
       previous: prev,
       current: next,
     });
-    if (next === 'downloading' && prev === 'paused') {
-      this.addLog({ code: 'download.resumed' });
-    } else if (next === 'downloading') {
-      this.addLog({ code: 'download.started' });
+    if (next === 'downloading') {
+      this.addLog({ code: this.downloadedBytes > 0 ? 'download.resumed' : 'download.started' });
     } else if (next === 'paused') {
       this.addLog({ code: 'download.paused' });
     } else if (next === 'cancelled') {
@@ -1022,10 +1198,14 @@ export class Download implements GlobalConfig {
 
   private startProgressTimer(): void {
     if (this.progressTimer !== null) return;
+    let ticks = 0;
     this.progressTimer = setInterval(() => {
+      ticks += 1;
       this.emitProgress();
       this.recoverStalledChunks();
-    }, 500);
+      // Bounds how much a crash can lose on long-running chunks.
+      if (ticks % PERSIST_EVERY_TICKS === 0) this.save();
+    }, PROGRESS_INTERVAL_MS);
   }
 
   private recoverStalledChunks(): void {
@@ -1070,7 +1250,7 @@ export class Download implements GlobalConfig {
         (c) => c.status === 'completed' || c.status === 'reassigned',
       ).length;
       // ETA = remaining segments × average elapsed per completed segment.
-      const elapsed = this.startedAt === 0 ? 0 : Date.now() - this.startedAt;
+      const elapsed = this.elapsedMs;
       const etaMs =
         doneSegments > 0 && doneSegments < totalSegments
           ? Math.round((elapsed / doneSegments) * (totalSegments - doneSegments))
@@ -1109,21 +1289,48 @@ export class Download implements GlobalConfig {
   }
 
   private journalWrite(entry: LogEventPayload): void {
-    if (this.journal !== true) return;
+    if (!this.journal) return;
     const append = this.io.appendFile;
     if (append === undefined) return;
     const line = new TextEncoder().encode(`${JSON.stringify(entry)}\n`);
     void append(this.journalPath(), line).catch(() => undefined);
   }
 
-  private async persistCurrentMeta(): Promise<void> {
+  /**
+   * Writes the meta sidecar and log. Calls are serialised, and those made
+   * while another save is running share a single follow-up save.
+   */
+  persist(): Promise<void> {
+    if (this.pendingSave !== null) return this.pendingSave;
+    const save = this.saveChain.then(() => {
+      this.pendingSave = null;
+      return this.disposed ? undefined : this.writeSidecars();
+    });
+    this.pendingSave = save;
+    this.saveChain = save.catch(() => undefined);
+    return save;
+  }
+
+  /** Fire-and-forget {@link persist}; the next save retries a failed one. */
+  private save(): void {
+    this.persist().catch(() => undefined);
+  }
+
+  private async writeSidecars(): Promise<void> {
     const locator = { dir: this.cachePath, id: this.id };
     updateMeta(this._meta, {
       state: dehydrateState(this._state),
       chunks: this.chunks.length > 0 ? this.getChunkSnapshots() : this._meta.chunks,
     });
     await persistMeta(this.io, locator, this._meta);
-    await persistLogs(this.io, locator, this._logs).catch(() => undefined);
+    const count = this._logs.length;
+    if (count === this.savedLogCount) return;
+    try {
+      await persistLogs(this.io, locator, this._logs);
+      this.savedLogCount = count;
+    } catch {
+      /* the log is informational; retried with the next save */
+    }
   }
 
   private async safeUnlink(path: string): Promise<void> {
@@ -1134,7 +1341,6 @@ export class Download implements GlobalConfig {
     }
   }
 }
-
 
 function formatBytes(n: number): string {
   if (n >= 1e9) return `${(n / 1e9).toFixed(2)} GB`;
@@ -1169,4 +1375,12 @@ async function raceSettled(p: Promise<void>): Promise<boolean> {
     Promise.resolve(),
   ]);
   return settled;
+}
+
+function failureOf(chunk: Chunk): Error {
+  return chunk.failure ?? new Error(chunk.lastError ?? `chunk ${chunk.id} failed`);
+}
+
+function withoutQuery(url: string): string {
+  return url.replace(/[?#].*$/, '');
 }

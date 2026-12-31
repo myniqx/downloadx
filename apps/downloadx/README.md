@@ -45,6 +45,8 @@ Deno, edge runtimes, or against a custom storage backend such as S3.
   registers each as a separate idle download so the caller picks the one to
   start. Segment concatenation is handled by an optional `concatSegments` I/O
   hook (ffmpeg recommended); without it a binary fallback produces a raw `.ts`.
+  Init sections (`#EXT-X-MAP`) and byte ranges are supported; live and encrypted
+  streams fail with a clear error.
 - **Observability** — a strictly-typed event emitter, an NDJSON diagnostic
   journal sidecar, and `describe()` / `describeText()` reports compact enough
   to paste into a dashboard, a log line, or an LLM prompt.
@@ -62,8 +64,10 @@ npm install @downloadx/core
 ```ts
 import {
   appendFile,
+  copyFile,
   mkdir,
   open,
+  readdir,
   readFile,
   rename,
   stat,
@@ -90,7 +94,7 @@ async function openRw(p: string) {
 
 const manager = await createDownloadX({
   io: {
-    fetch: globalThis.fetch,
+    fetch: (url, init) => fetch(url, init as RequestInit),
     mkdir: async (p) => {
       await mkdir(p, { recursive: true });
     },
@@ -121,6 +125,7 @@ const manager = await createDownloadX({
       await unlink(p).catch(() => undefined);
     },
     joinPath: (...segs) => join(...segs),
+    listDir: (p) => readdir(p),
     // Optional — each one unlocks a feature:
     truncate: async (p, size) => {
       const fh = await openRw(p);
@@ -134,6 +139,9 @@ const manager = await createDownloadX({
       await appendFile(p, buf);
     },
     fileSize: async (p) => (await stat(p)).size,
+    copyFile: async (from, to) => {
+      await copyFile(from, to);
+    },
   },
   targetPath: './downloads',
   maxParallel: 3,
@@ -176,7 +184,8 @@ Config fields:
 | `speedLimit`        | `0`          | Manager-wide bytes/sec cap shared by all downloads. `0` = unlimited.                                                                                  |
 | `requestTimeout`    | `30000`      | Network **idle** timeout (ms): aborts and retries an attempt only when no bytes arrive for this long. Long downloads are unaffected while data flows. |
 | `headers`           | `{}`         | Default HTTP headers.                                                                                                                                 |
-| `journal`           | `false`      | Write an NDJSON event journal (`{filename}.downloadx.log`) next to the meta file. Requires `io.appendFile`.                                           |
+| `chunkMode`         | `'auto'`     | `'auto'` or `'single'` (one connection, never split). `'fixed'` currently behaves like `'auto'`.                                                       |
+| `journal`           | `false`      | Write an NDJSON event journal (`{id}.downloadx.log`) next to the meta file. Requires `io.appendFile`.                                           |
 
 `cachePath` is fixed at construction (defaults to `targetPath` when omitted)
 and cannot be changed afterwards — part files and meta sidecars stay where
@@ -187,9 +196,13 @@ they were first written.
 - `addUrl(url, options?)` → `Promise<Download>` — `options.targetPath`
   overrides the manager's `targetPath` for this download only; other
   per-download overrides include `filename`, `description`, `metadata`,
-  `headers`, `chunkMode`, `targetChunkCount`, `speedLimit`, `id`, `autoStart`.
+  `headers`, `chunkMode`, `targetChunkCount`, `minChunkSize`, `speedLimit`,
+  `maxRetries`, `retryDelay`, `retryBackoff`, `journal`, `id`, `autoStart`.
+  Overrides are persisted, so they survive a restart.
 - `start(id?)` / `pause(id?)` / `clear(id?)`
 - `list()` / `get(id)`
+- `queued` / `moveInQueue(id, position)` — what waits for a free slot, next one
+  first; `0` runs next
 - `describeAll()` — compact status reports for every download
 - `setMaxParallel(n)` / `setTargetPath(p)`
 - `setSpeedLimit(bytesPerSec | null)` — manager-wide cap **shared by all
@@ -199,12 +212,18 @@ they were first written.
   `setJournal(enabled | null, override?)` — pass `override: true` to force the
   new value onto every download; `null` resets to the built-in default. Without
   `override`, only downloads still carrying the old global value are updated.
+- `setChunkMode(mode | null, override?)` / `setMaxRetries(n | null, override?)` /
+  `setRetryDelay(ms | null, override?)` / `setRetryBackoff(n | null, override?)` —
+  `null` restores the default; `override: true` drops the per-download values
+- `setRequestTimeout(ms | null)` — network idle timeout for all downloads
 - `setHeaders(patch | null)` — merge HTTP headers into the global config;
   `null` values in the patch remove that key; pass `null` to clear all global headers
 
 ### `Download` methods
 
 - `start()` / `pause()` / `cancel()` / `clear()`
+- `isRunning` / `isStopping` / `whenIdle()` — whether a run is active, whether a
+  pause or cancel is still taking effect, and a promise for the end of the run
 - `setSpeedLimit(bytesPerSec | null)` — `null` clears the per-download
   override and falls back to the manager value; `0` disables the cap
 - `setTargetPath(path | null)` — `null` clears the override and falls back to
@@ -212,6 +231,10 @@ they were first written.
 - `setTargetChunkCount(n | null)` / `setMinChunkSize(bytes | null)` /
   `setJournal(enabled | null)` — per-download overrides; `null` clears and
   reverts to the global value
+- `setChunkMode(mode | null)` / `setMaxRetries(n | null)` /
+  `setRetryDelay(ms | null)` / `setRetryBackoff(n | null)` — same rule
+- `setUrl(url)` — continue from a new address of the same file, for example
+  after a signed link expired; only while it isn't running or completed
 - `setFilename(name | null)` — override the final filename; `null` reverts to
   the probe/URL-derived name
 - `setDescription(text | null)` — attach a free-form note to this download
@@ -230,8 +253,8 @@ they were first written.
   as a short plain-text block, safe to paste into a prompt or log
 - `.emitter` — typed EventEmitter for this download
 
-> **Part file location:** the in-progress `.part` file is always written to
-> `{cachePath}/{id}.part`, not next to the final target. This means renaming
+> **Part file location:** the in-progress file is always written to
+> `{cachePath}/{id}.downloadx.part`, not next to the final target. This means renaming
 > or changing the filename mid-download never loses the downloaded bytes.
 > The file is only moved to `{targetPath}/{filename}` on successful completion.
 
@@ -253,6 +276,7 @@ interface InjectedFunctions {
   truncate?: (path, size) => Promise<void>; // disk pre-allocation
   appendFile?: (path, bytes) => Promise<void>; // NDJSON journal
   fileSize?: (path) => Promise<number>; // final size verification
+  copyFile?: (from, to) => Promise<void>; // fallback when rename crosses devices
   concatSegments?: (segments: string[], output: string) => Promise<void>; // HLS concat
 }
 ```
@@ -274,14 +298,14 @@ import { spawn } from 'node:child_process';
 
 const io = {
   // ...other fields,
-  concatSegments: (segments, output) =>
-    new Promise((resolve, reject) => {
-      // Write a concat list file so ffmpeg doesn't hit ARG_MAX on large playlists.
-      const listPath = output + '.ffconcat';
-      const content = 'ffconcat version 1.0\n' +
-        segments.map(s => `file '${s}'`).join('\n');
-      await writeFile(listPath, Buffer.from(content));
+  concatSegments: async (segments, output) => {
+    // Write a concat list file so ffmpeg doesn't hit ARG_MAX on large playlists.
+    const listPath = output + '.ffconcat';
+    const content = 'ffconcat version 1.0\n' +
+      segments.map(s => `file '${s}'`).join('\n');
+    await writeFile(listPath, content);
 
+    await new Promise((resolve, reject) => {
       const ff = spawn('ffmpeg', [
         '-f', 'concat', '-safe', '0', '-i', listPath,
         '-c', 'copy',   // remux only — no re-encode
@@ -292,7 +316,8 @@ const io = {
         unlink(listPath).catch(() => undefined);
         code === 0 ? resolve() : reject(new Error(`ffmpeg exited ${code}`));
       });
-    }),
+    });
+  },
 };
 ```
 
@@ -333,7 +358,7 @@ listeners see exactly what the Download emitted).
 | `stateChange`    | `{ downloadId, previous, current }`                                                                                                       |
 | `error`          | `{ downloadId, chunkId?, error, fatal }`                                                                                                  |
 | `completed`      | `{ downloadId, filename, totalBytes, durationMs }`                                                                                        |
-| `diagnostic`     | `{ downloadId, chunkId?, level, code, message, timestamp, data? }` — retries, splits, timeouts, fallbacks; identical to the journal lines |
+| `log`            | `{ downloadId, timestamp, level, message }` — retries, splits, timeouts, fallbacks; identical to the journal lines                        |
 
 ### Resume semantics
 
@@ -342,12 +367,12 @@ will:
 
 1. Re-probe the URL.
 2. Compare ETag → Last-Modified → size against the stored meta.
-3. Resume from recorded chunk offsets if validators match; otherwise discard
-   the old `.part` and start fresh.
+3. Resume from recorded chunk offsets if validators match and the part file
+   really holds the recorded bytes; otherwise discard it and start fresh.
 
 Ranged requests also carry `If-Range` (ETag or Last-Modified), so a resource
 that changes mid-download cannot be spliced into stale bytes — the server
-answers `200`, which triggers a clean single-chunk restart.
+answers `200`, and the download starts over with the new version.
 
 ### Robustness guarantees
 
@@ -359,10 +384,23 @@ answers `200`, which triggers a clean single-chunk restart.
 - Chunk writes are clamped to the chunk's current range; a split that shrinks
   an in-flight chunk simply makes it finish earlier.
 - Chunks stuck in `stalled` quality for ~15 s have their request reissued
-  automatically (within the normal retry budget).
+  automatically; this only uses up a retry when the previous restart brought no
+  progress.
 - Downloads with no `Content-Length` stream to EOF in a single chunk.
 - When `io.fileSize` is provided, the assembled file's size is verified
   before the final rename.
+- **Existing files are never overwritten.** If the target name is taken, the file
+  is saved as `name (1).ext`, `name (2).ext`, ... and `filename` is updated.
+- Filenames suggested by the server are sanitised: directories are dropped and
+  characters that are invalid on any major platform are replaced.
+- `Authorization`, `Cookie` and `Proxy-Authorization` are not sent when a
+  redirect or playlist points to a different host. Subdomains of the original
+  host keep them. Header values never appear in logs.
+- When a redirected (for example signed) URL expires during a transfer, the
+  original URL is probed again and the download continues with the new link.
+- A connection that closes before all bytes arrived counts as a transient error.
+  Retries are only used up by attempts that bring no progress, and
+  `Retry-After` is respected (up to 5 minutes).
 
 ### Dynamic chunking
 

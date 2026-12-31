@@ -1,1116 +1,572 @@
-import 'package:flutter/material.dart';
+import 'dart:convert';
 
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../l10n/l10n.dart';
+import '../models/file_kind.dart';
+import '../models/settings.dart';
+import '../services/bridge_server.dart';
+import '../services/mcp_service.dart';
 import '../services/download_service.dart';
-import '../services/settings_store.dart';
+import '../services/system_links.dart';
 import '../util/format.dart';
-import '../util/palette.dart';
-import 'widgets/ui/dlx_button.dart';
-import 'widgets/ui/dlx_card.dart';
-import 'widgets/ui/folder_picker_dialog.dart';
+import 'theme.dart';
+import 'welcome_dialog.dart';
+import 'widgets/app_options.dart';
+import 'widgets/basics.dart';
+import 'widgets/fields.dart';
 
-class SettingsScreen extends StatefulWidget {
+/// The global settings. Every change is applied and saved right away.
+class SettingsScreen extends StatelessWidget {
+  const SettingsScreen({
+    super.key,
+    required this.service,
+    this.bridge,
+    this.mcp,
+    this.startAtLogin,
+    this.onQuit,
+    this.onBack,
+  });
+
   final DownloadService service;
-  const SettingsScreen({super.key, required this.service});
-
-  @override
-  State<SettingsScreen> createState() => _SettingsScreenState();
-}
-
-class _SettingsScreenState extends State<SettingsScreen> {
-  late GlobalSettings _s;
-  late final TextEditingController _targetPath;
-  late final TextEditingController _speedLimit;
-  bool _dirty = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _s = widget.service.settings.copy();
-    _targetPath = TextEditingController(text: _s.targetPath);
-    _speedLimit = TextEditingController(
-        text: _s.speedLimit == 0 ? '' : formatBytes(_s.speedLimit));
-    _targetPath.addListener(_markDirty);
-    _speedLimit.addListener(_markDirty);
-  }
-
-  @override
-  void dispose() {
-    _targetPath.dispose();
-    _speedLimit.dispose();
-    super.dispose();
-  }
-
-  void _markDirty() => setState(() => _dirty = true);
-
-  Future<void> _apply() async {
-    _s.targetPath = _targetPath.text.trim();
-    _s.speedLimit =
-        _speedLimit.text.trim().isEmpty ? 0 : (parseSpeedLimit(_speedLimit.text) ?? 0);
-    await widget.service.applySettings(_s);
-    if (mounted) setState(() => _dirty = false);
-  }
-
-  void _discard() {
-    setState(() {
-      _s = widget.service.settings.copy();
-      _targetPath.text = _s.targetPath;
-      _speedLimit.text = _s.speedLimit == 0 ? '' : formatBytes(_s.speedLimit);
-      _dirty = false;
-    });
-  }
+  final BridgeServer? bridge;
+  final McpService? mcp;
+  final StartAtLogin? startAtLogin;
+  final VoidCallback? onQuit;
+  final VoidCallback? onBack;
 
   @override
   Widget build(BuildContext context) {
-    final width = MediaQuery.sizeOf(context).width;
-    final isDesktop = width >= kSettingsBreakpoint;
+    final settings = service.settings;
+    final values = settings.toJson();
+    void set(String key, Object? value) =>
+        guard(context, () => service.updateSettings({key: value}));
 
-    return Scaffold(
-      backgroundColor: AppColors.surfaceContainerLowest,
-      body: Column(
-        children: [
-          Expanded(
-            child: isDesktop
-                ? _DesktopLayout(
-                    s: _s,
-                    targetPath: _targetPath,
-                    speedLimit: _speedLimit,
-                    onChanged: () => setState(_markDirty),
-                  )
-                : _MobileLayout(
-                    s: _s,
-                    targetPath: _targetPath,
-                    speedLimit: _speedLimit,
-                    onApply: _apply,
-                    onChanged: () => setState(_markDirty),
-                  ),
-          ),
-          if (isDesktop)
-            _SaveBar(dirty: _dirty, onApply: _apply, onDiscard: _discard),
-        ],
-      ),
-    );
-  }
-}
-
-const double kSettingsBreakpoint = 768;
-
-// ---------------------------------------------------------------------------
-// Desktop layout — two-column
-// ---------------------------------------------------------------------------
-
-class _DesktopLayout extends StatelessWidget {
-  final GlobalSettings s;
-  final TextEditingController targetPath;
-  final TextEditingController speedLimit;
-  final VoidCallback onChanged;
-
-  const _DesktopLayout({
-    required this.s,
-    required this.targetPath,
-    required this.speedLimit,
-    required this.onChanged,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return SingleChildScrollView(
-      padding: const EdgeInsets.all(AppSpacing.marginDesktop),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          // Left column
-          Expanded(
-            child: Column(
-              children: [
-                _EngineSection(
-                    s: s,
-                    targetPath: targetPath,
-                    speedLimit: speedLimit,
-                    onChanged: onChanged),
-                const SizedBox(height: AppSpacing.lg),
-                _DirectorySection(targetPath: targetPath, onChanged: onChanged),
-              ],
-            ),
-          ),
-          const SizedBox(width: AppSpacing.lg),
-          // Right column
-          SizedBox(
-            width: 320,
-            child: Column(
-              children: [
-                _AboutCard(),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Mobile layout — single column scroll
-// ---------------------------------------------------------------------------
-
-class _MobileLayout extends StatelessWidget {
-  final GlobalSettings s;
-  final TextEditingController targetPath;
-  final TextEditingController speedLimit;
-  final VoidCallback onApply;
-  final VoidCallback onChanged;
-
-  const _MobileLayout({
-    required this.s,
-    required this.targetPath,
-    required this.speedLimit,
-    required this.onApply,
-    required this.onChanged,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(
-        AppSpacing.marginMobile,
-        AppSpacing.lg,
-        AppSpacing.marginMobile,
-        100,
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text('Configuration',
-              style: AppTextStyles.headlineLgMobile
-                  .copyWith(color: AppColors.onSurface)),
-          const SizedBox(height: AppSpacing.xs),
-          Text('Manage your global download preferences.',
-              style:
-                  AppTextStyles.bodyMd.copyWith(color: AppColors.onSurfaceVariant)),
-          const SizedBox(height: AppSpacing.xl),
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Expanded(
-                flex: 8,
-                child: _EngineSection(
-                    s: s,
-                    targetPath: targetPath,
-                    speedLimit: speedLimit,
-                    onChanged: onChanged),
-              ),
-            ],
-          ),
-          const SizedBox(height: AppSpacing.lg),
-          _DirectorySection(targetPath: targetPath, onChanged: onChanged),
-          const SizedBox(height: AppSpacing.lg),
-          _MobileSaveCard(onApply: onApply),
-          const SizedBox(height: AppSpacing.lg),
-          _AboutCard(),
-        ],
-      ),
-    );
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Engine Parameters section
-// ---------------------------------------------------------------------------
-
-class _EngineSection extends StatelessWidget {
-  final GlobalSettings s;
-  final TextEditingController targetPath;
-  final TextEditingController speedLimit;
-  final VoidCallback onChanged;
-
-  const _EngineSection({
-    required this.s,
-    required this.targetPath,
-    required this.speedLimit,
-    required this.onChanged,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return DlxCard(
-      title: 'Engine Parameters',
-      titleIcon: Icons.memory_rounded,
-      titleIconColor: AppColors.primary,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-
-          // Download folder
-          _FieldLabel('Default Download Directory'),
-          const SizedBox(height: AppSpacing.xs),
-          _PathField(controller: targetPath, showPicker: true),
-          const SizedBox(height: AppSpacing.lg),
-
-          // 2-column number grid
-          _TwoCol(
-            left: _NumberInputField(
-              icon: Icons.layers_rounded,
-              label: 'Max Concurrent Downloads',
-              value: s.maxParallel,
-              min: 1,
-              max: 32,
-              onChanged: (v) {
-                s.maxParallel = v;
-                onChanged();
-              },
-            ),
-            right: _NumberInputField(
-              icon: Icons.cable_rounded,
-              label: 'Connections Per File',
-              value: s.targetChunkCount,
-              min: 1,
-              max: 64,
-              onChanged: (v) {
-                s.targetChunkCount = v;
-                onChanged();
-              },
-            ),
-          ),
-          const SizedBox(height: AppSpacing.lg),
-
-          // Global speed limit
-          _FieldLabel('Global Bandwidth Limit'),
-          const SizedBox(height: AppSpacing.xs),
-          Row(
-            children: [
-              Expanded(child: _PathField(controller: speedLimit, hint: 'e.g. 5M — empty = unlimited')),
-            ],
-          ),
-          const SizedBox(height: AppSpacing.lg),
-
-          // Slider row
-          _TwoCol(
-            left: _SliderField(
-              label: 'Max Retries',
-              value: s.maxRetries.toDouble(),
-              min: 0,
-              max: 20,
-              displayValue: '${s.maxRetries}',
-              displayColor: AppColors.primary,
-              minLabel: '0',
-              maxLabel: '20',
-              onChanged: (v) {
-                s.maxRetries = v.round();
-                onChanged();
-              },
-            ),
-            right: _SliderField(
-              label: 'Idle Timeout',
-              value: s.requestTimeout.toDouble().clamp(5000, 120000),
-              min: 5000,
-              max: 120000,
-              displayValue: formatDuration(s.requestTimeout),
-              displayColor: AppColors.tertiary,
-              minLabel: '5s',
-              maxLabel: '120s',
-              onChanged: (v) {
-                s.requestTimeout = v.round();
-                onChanged();
-              },
-            ),
-          ),
-          const SizedBox(height: AppSpacing.lg),
-
-          // Min chunk size + journal
-          _TwoCol(
-            left: _DropdownField<int>(
-              label: 'Minimum Chunk Size',
-              value: _nearestChunkSize(s.minChunkSize),
-              items: const [
-                (64 * 1024, '64 KB'),
-                (256 * 1024, '256 KB'),
-                (1024 * 1024, '1 MB'),
-                (4 * 1024 * 1024, '4 MB'),
-                (8 * 1024 * 1024, '8 MB'),
-                (16 * 1024 * 1024, '16 MB'),
-              ],
-              onChanged: (v) {
-                s.minChunkSize = v;
-                onChanged();
-              },
-            ),
-            right: _ToggleField(
-              label: 'NDJSON Journaling',
-              subtitle: 'Log detailed download telemetry',
-              value: s.journal,
-              onChanged: (v) {
-                s.journal = v;
-                onChanged();
-              },
-            ),
-          ),
-          const SizedBox(height: AppSpacing.lg),
-
-          // Toggle row
-          _ToggleRow(
-            label: 'Auto-resume interrupted downloads',
-            subtitle: 'Attempt to recover network drops automatically',
-            value: true,
-            onChanged: (_) {},
-          ),
-          const Divider(color: AppColors.surfaceContainerHigh, height: 1),
-          _ToggleRow(
-            label: 'Pre-allocate disk space',
-            subtitle: 'Prevents fragmentation for large files',
-            value: true,
-            onChanged: (_) {},
-          ),
-        ],
-      ),
-    );
-  }
-
-  static int _nearestChunkSize(int val) {
-    const opts = [
-      64 * 1024, 256 * 1024, 1024 * 1024,
-      4 * 1024 * 1024, 8 * 1024 * 1024, 16 * 1024 * 1024
-    ];
-    return opts.reduce((a, b) => (a - val).abs() < (b - val).abs() ? a : b);
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Directory section — download folder + routing rules
-// ---------------------------------------------------------------------------
-
-class _DirectorySection extends StatefulWidget {
-  final TextEditingController targetPath;
-  final VoidCallback onChanged;
-
-  const _DirectorySection({required this.targetPath, required this.onChanged});
-
-  @override
-  State<_DirectorySection> createState() => _DirectorySectionState();
-}
-
-class _DirectorySectionState extends State<_DirectorySection> {
-  final List<_RoutingRule> _rules = [
-    _RoutingRule(
-        icon: Icons.movie_outlined,
-        label: 'Video Files',
-        extensions: '*.mp4, *.mkv, *.avi',
-        path: '~/Videos/dlx'),
-    _RoutingRule(
-        icon: Icons.description_outlined,
-        label: 'Documents',
-        extensions: '*.pdf, *.doc, *.zip',
-        path: '~/Documents/DL'),
-  ];
-
-  @override
-  Widget build(BuildContext context) {
-    return DlxCard(
-      title: 'Directory Mapping',
-      titleIcon: Icons.folder_open_rounded,
-      titleIconColor: AppColors.secondary,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-
-          // Auto-routing rules table
-          Container(
-            decoration: BoxDecoration(
-              border: Border.all(color: AppColors.surfaceContainerHigh),
-              borderRadius: BorderRadius.circular(AppRadius.lg),
-            ),
-            child: Column(
-              children: [
-                // Header
-                Container(
-                  decoration: const BoxDecoration(
-                    color: AppColors.surfaceContainerHigh,
-                    borderRadius: BorderRadius.vertical(
-                        top: Radius.circular(AppRadius.lg)),
-                  ),
-                  padding: const EdgeInsets.symmetric(
-                      horizontal: AppSpacing.sm, vertical: AppSpacing.xs),
-                  child: Row(
-                    children: [
-                      Text('Auto-Routing Rules',
-                          style: AppTextStyles.labelSm
-                              .copyWith(color: AppColors.onSurfaceVariant)),
-                      const Spacer(),
-                      DlxButton(
-                        icon: Icons.add_rounded,
-                        label: 'Add Rule',
-                        onPressed: _addRule,
-                        variant: DlxButtonVariant.ghost,
-                        size: DlxButtonSize.sm,
-                      ),
-                    ],
-                  ),
-                ),
-                // Rule rows
-                ..._rules.asMap().entries.map((e) {
-                  final i = e.key;
-                  final rule = e.value;
-                  return Column(
-                    children: [
-                      if (i > 0)
-                        const Divider(
-                            color: AppColors.surfaceContainerHigh, height: 1),
-                      _RuleRow(
-                        rule: rule,
-                        onRemove: () =>
-                            setState(() => _rules.removeAt(i)),
-                      ),
-                    ],
-                  );
-                }),
-                if (_rules.isEmpty)
-                  Padding(
-                    padding: const EdgeInsets.all(AppSpacing.lg),
-                    child: Text('No routing rules yet.',
-                        style: AppTextStyles.labelSm
-                            .copyWith(color: AppColors.onSurfaceVariant)),
-                  ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  void _addRule() {
-    setState(() {
-      _rules.add(_RoutingRule(
-        icon: Icons.insert_drive_file_outlined,
-        label: 'New Rule',
-        extensions: '*.ext',
-        path: '~/Downloads/dlx',
-      ));
-    });
-  }
-}
-
-class _RoutingRule {
-  final IconData icon;
-  final String label;
-  final String extensions;
-  final String path;
-
-  _RoutingRule({
-    required this.icon,
-    required this.label,
-    required this.extensions,
-    required this.path,
-  });
-}
-
-class _RuleRow extends StatelessWidget {
-  final _RoutingRule rule;
-  final VoidCallback onRemove;
-
-  const _RuleRow({required this.rule, required this.onRemove});
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(
-          horizontal: AppSpacing.sm, vertical: AppSpacing.sm),
-      child: Row(
-        children: [
-          Container(
-            width: 32,
-            height: 32,
-            decoration: BoxDecoration(
-              color: AppColors.surfaceVariant,
-              borderRadius: BorderRadius.circular(AppRadius.def),
-            ),
-            child: Icon(rule.icon, size: 18, color: AppColors.onSurfaceVariant),
-          ),
-          const SizedBox(width: AppSpacing.sm),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(rule.label,
-                    style:
-                        AppTextStyles.bodyMd.copyWith(color: AppColors.onSurface)),
-                Text(rule.extensions,
-                    style: const TextStyle(
-                      fontFamily: 'monospace',
-                      fontSize: 10,
-                      color: AppColors.onSurfaceVariant,
-                    )),
-              ],
-            ),
-          ),
-          const SizedBox(width: AppSpacing.sm),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [
-                Text(rule.path,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style:
-                        AppTextStyles.bodyMd.copyWith(color: AppColors.onSurface)),
-                DlxButton(
-                  label: 'Remove',
-                  onPressed: onRemove,
-                  variant: DlxButtonVariant.danger,
-                  size: DlxButtonSize.sm,
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-// ---------------------------------------------------------------------------
-// About card
-// ---------------------------------------------------------------------------
-
-class _AboutCard extends StatelessWidget {
-  @override
-  Widget build(BuildContext context) {
-    return DlxCard(
-      title: 'About',
-      titleIcon: Icons.info_outline_rounded,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          _AboutRow(label: 'Version', value: 'v1.0.0'),
-          const Divider(color: AppColors.outlineVariant, height: 16),
-          _AboutRow(label: 'Engine', value: 'downloadx-dart'),
-          const Divider(color: AppColors.outlineVariant, height: 16),
-          _AboutRow(
-              label: 'License',
-              value: 'Open Source',
-              valueColor: AppColors.secondary),
-          const SizedBox(height: AppSpacing.md),
-          Center(
-            child: DlxButton(
-              label: 'Check for Updates',
-              onPressed: () {},
-              variant: DlxButtonVariant.ghost,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _AboutRow extends StatelessWidget {
-  final String label;
-  final String value;
-  final Color valueColor;
-
-  const _AboutRow({
-    required this.label,
-    required this.value,
-    this.valueColor = AppColors.onSurface,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+    Widget fields(List<FieldSpec> specs) => Column(
       children: [
-        Text(label,
-            style: AppTextStyles.labelSm
-                .copyWith(color: AppColors.onSurfaceVariant)),
-        Text(value,
-            style: AppTextStyles.dataDisplay.copyWith(color: valueColor)),
+        for (final spec in specs)
+          if (spec.global)
+            SettingField(
+              key: ValueKey(spec.key),
+              spec: spec,
+              value: values[spec.key],
+              onChanged: (v) => set(spec.key, v),
+            ),
+      ],
+    );
+
+    return ListView(
+      padding: const EdgeInsets.all(Gap.xl),
+      children: [
+        Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 680),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    if (onBack != null)
+                      IconButton(
+                        tooltip: tr('Back'),
+                        icon: const Icon(Icons.arrow_back),
+                        onPressed: onBack,
+                      ),
+                    Text(tr('Settings'), style: TextSizes.title),
+                  ],
+                ),
+                const SizedBox(height: Gap.l),
+                Panel(
+                  title: tr('Files'),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      fields(saveFields),
+                      _TypeFolders(settings: settings, set: set),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: Gap.l),
+                Panel(title: tr('Speed'), child: fields(speedFields)),
+                const SizedBox(height: Gap.l),
+                _TimesPanel(settings: settings, set: set),
+                const SizedBox(height: Gap.l),
+                Panel(title: tr('Network'), child: fields(networkFields)),
+                if (bridge != null) ...[
+                  const SizedBox(height: Gap.l),
+                  _BrowserPanel(
+                    settings: settings,
+                    bridge: bridge!,
+                    set: set,
+                    onSetUp: () => showWelcomeDialog(
+                      context,
+                      service,
+                      bridge: bridge,
+                      startAtLogin: startAtLogin,
+                    ),
+                  ),
+                ],
+                if (mcp != null) ...[
+                  const SizedBox(height: Gap.l),
+                  _AgentPanel(settings: settings, mcp: mcp!, set: set),
+                ],
+                const SizedBox(height: Gap.l),
+                Panel(
+                  title: tr('App'),
+                  child: Column(
+                    children: [
+                      LanguagePicker(service: service),
+                      SettingLine(
+                        label: tr('Appearance'),
+                        control: SegmentedButton<AppThemeMode>(
+                          showSelectedIcon: false,
+                          segments: [
+                            ButtonSegment(
+                              value: AppThemeMode.system,
+                              label: Text(tr('System')),
+                            ),
+                            ButtonSegment(
+                              value: AppThemeMode.light,
+                              label: Text(tr('Light')),
+                            ),
+                            ButtonSegment(
+                              value: AppThemeMode.dark,
+                              label: Text(tr('Dark')),
+                            ),
+                          ],
+                          selected: {settings.themeMode},
+                          onSelectionChanged: (s) =>
+                              set('themeMode', s.single.name),
+                        ),
+                      ),
+                      SettingLine(
+                        label: tr('Continue downloads after a restart'),
+                        help: tr('What was running when dlx ended goes on'),
+                        control: Switch(
+                          value: settings.resumeOnStart,
+                          onChanged: (v) => set('resumeOnStart', v),
+                        ),
+                      ),
+                      if (startAtLogin?.isSupported ?? false)
+                        StartAtLoginLine(startAtLogin: startAtLogin!),
+                      if (onQuit != null) ...[
+                        SettingLine(
+                          label: tr('Notifications'),
+                          help: tr(
+                            'When a download finishes or fails while you are '
+                            'not looking at dlx',
+                          ),
+                          control: Switch(
+                            value: settings.notifications,
+                            onChanged: (v) => set('notifications', v),
+                          ),
+                        ),
+                        SettingLine(
+                          label: tr('Keep running when the window is closed'),
+                          help: tr(
+                            'Downloads and the browser connection continue. '
+                            'Start dlx again to bring the window back.',
+                          ),
+                          control: Switch(
+                            value: settings.keepRunning,
+                            onChanged: (v) => set('keepRunning', v),
+                          ),
+                        ),
+                        SettingLine(
+                          label: tr('Quit dlx'),
+                          help: tr(
+                            'Stops all downloads; they can be continued later.',
+                          ),
+                          control: OutlinedButton(
+                            onPressed: onQuit,
+                            child: Text(tr('Quit')),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                const SizedBox(height: Gap.l),
+                Wrap(
+                  spacing: Gap.s,
+                  runSpacing: Gap.s,
+                  alignment: WrapAlignment.spaceBetween,
+                  children: [
+                    OutlinedButton(
+                      onPressed: () => _override(context),
+                      child: Text(tr('Apply to every download')),
+                    ),
+                    TextButton(
+                      onPressed: () => _reset(context),
+                      child: Text(tr('Reset to defaults')),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
       ],
     );
   }
-}
 
-// ---------------------------------------------------------------------------
-// Save bar (desktop sticky bottom)
-// ---------------------------------------------------------------------------
+  Map<String, Object?> _engineValues(Settings s, Set<String> without) => {
+    for (final e in s.toJson().entries)
+      if (Settings.engineKeys.contains(e.key) && !without.contains(e.key))
+        e.key: e.value,
+  };
 
-class _SaveBar extends StatelessWidget {
-  final bool dirty;
-  final VoidCallback onApply;
-  final VoidCallback onDiscard;
-
-  const _SaveBar(
-      {required this.dirty, required this.onApply, required this.onDiscard});
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      decoration: BoxDecoration(
-        color: AppColors.surfaceContainer.withValues(alpha: 0.9),
-        border: const Border(top: BorderSide(color: AppColors.outlineVariant)),
+  Future<void> _override(BuildContext context) async {
+    if (!await confirm(
+      context,
+      title: tr('Apply to every download?'),
+      message: tr(
+        'Unfinished downloads lose the speed, network and folder '
+        'options you set for them and follow the global settings.',
       ),
-      padding: const EdgeInsets.symmetric(
-          horizontal: AppSpacing.marginDesktop, vertical: AppSpacing.md),
-      child: Row(
-        children: [
-          if (dirty) ...[
-            const Icon(Icons.info_outline_rounded,
-                size: 16, color: AppColors.tertiary),
-            const SizedBox(width: AppSpacing.xs),
-            Text('Unsaved changes',
-                style: AppTextStyles.labelSm
-                    .copyWith(color: AppColors.onSurfaceVariant)),
-          ],
-          const Spacer(),
-          DlxButton(
-            label: 'Discard',
-            onPressed: dirty ? onDiscard : null,
-            variant: DlxButtonVariant.ghost,
-            disabled: !dirty,
-          ),
-          const SizedBox(width: AppSpacing.md),
-          DlxButton(
-            label: 'Apply Settings',
-            onPressed: dirty ? onApply : null,
-            variant: DlxButtonVariant.filled,
-            disabled: !dirty,
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Mobile save card
-// ---------------------------------------------------------------------------
-
-class _MobileSaveCard extends StatelessWidget {
-  final VoidCallback onApply;
-  const _MobileSaveCard({required this.onApply});
-
-  @override
-  Widget build(BuildContext context) {
-    return DlxCard(
-      child: Column(
-        children: [
-          Text('Changes are applied immediately to new tasks.',
-              textAlign: TextAlign.center,
-              style: AppTextStyles.labelSm
-                  .copyWith(color: AppColors.onSurfaceVariant)),
-          const SizedBox(height: AppSpacing.md),
-          DlxButton(
-            icon: Icons.save_rounded,
-            label: 'Apply Configuration',
-            onPressed: onApply,
-            variant: DlxButtonVariant.filled,
-            size: DlxButtonSize.lg,
-            shape: DlxButtonShape.pill,
-          ),
-          const SizedBox(height: AppSpacing.sm),
-          DlxButton(
-            icon: Icons.restart_alt_rounded,
-            label: 'Reset to Defaults',
-            onPressed: () {},
-            variant: DlxButtonVariant.outline,
-            size: DlxButtonSize.lg,
-            shape: DlxButtonShape.pill,
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Shared field widgets
-// ---------------------------------------------------------------------------
-
-
-class _FieldLabel extends StatelessWidget {
-  final String text;
-  const _FieldLabel(this.text);
-
-  @override
-  Widget build(BuildContext context) {
-    return Text(text,
-        style: AppTextStyles.labelSm.copyWith(color: AppColors.onSurfaceVariant));
-  }
-}
-
-class _TwoCol extends StatelessWidget {
-  final Widget left;
-  final Widget right;
-  const _TwoCol({required this.left, required this.right});
-
-  @override
-  Widget build(BuildContext context) {
-    final width = MediaQuery.sizeOf(context).width;
-    if (width < 500) {
-      return Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [left, const SizedBox(height: AppSpacing.lg), right]);
+      action: tr('Apply'),
+    )) {
+      return;
     }
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Expanded(child: left),
-        const SizedBox(width: AppSpacing.lg),
-        Expanded(child: right),
-      ],
+    if (!context.mounted) return;
+    await guard(context, () async {
+      await service.updateSettings(
+        _engineValues(service.settings, {'headers'}),
+        override: true,
+      );
+      if (!context.mounted) return;
+      notify(context, tr('All downloads use these settings'));
+    });
+  }
+
+  Future<void> _reset(BuildContext context) async {
+    if (!await confirm(
+      context,
+      title: tr('Reset to defaults?'),
+      message: tr(
+        'All settings except the folder, the language and the agent token go '
+        'back to their defaults.',
+      ),
+      action: tr('Reset'),
+    )) {
+      return;
+    }
+    if (!context.mounted) return;
+    await guard(
+      context,
+      () => service.updateSettings(service.settings.defaults().toJson()),
     );
   }
 }
 
-class _PathField extends StatelessWidget {
-  final TextEditingController controller;
-  final String? hint;
-  final bool showPicker;
+typedef _Set = void Function(String key, Object? value);
 
-  const _PathField({required this.controller, this.hint, this.showPicker = false});
-
-  static bool get _supportsNativePicker => true;
-
-  Future<void> _pickFolder(BuildContext context) async {
-    final initial = controller.text.trim().isNotEmpty ? controller.text.trim() : null;
-    final path = await showFolderPicker(context, initialPath: initial);
-    if (path != null) controller.text = path;
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      decoration: BoxDecoration(
-        color: AppColors.surfaceDim,
-        borderRadius: BorderRadius.circular(AppRadius.lg),
-        border: Border.all(color: AppColors.outlineVariant),
-      ),
-      padding: const EdgeInsets.symmetric(
-          horizontal: AppSpacing.sm, vertical: AppSpacing.sm),
-      child: Row(
-        children: [
-          const Icon(Icons.storage_rounded,
-              size: 20, color: AppColors.onSurfaceVariant),
-          const SizedBox(width: AppSpacing.sm),
-          Expanded(
-            child: TextField(
-              controller: controller,
-              style: AppTextStyles.dataDisplay
-                  .copyWith(color: AppColors.onSurface),
-              decoration: InputDecoration(
-                border: InputBorder.none,
-                isDense: true,
-                contentPadding: EdgeInsets.zero,
-                hintText: hint,
-                hintStyle: AppTextStyles.bodyMd
-                    .copyWith(color: AppColors.onSurfaceVariant),
-              ),
-            ),
-          ),
-          if (showPicker && _supportsNativePicker) ...[
-            const SizedBox(width: AppSpacing.xs),
-            Builder(
-              builder: (ctx) => DlxButton(
-                icon: Icons.folder_open_rounded,
-                tooltip: 'Browse',
-                onPressed: () => _pickFolder(ctx),
-                variant: DlxButtonVariant.ghost,
-                shape: DlxButtonShape.circle,
-                size: DlxButtonSize.sm,
-              ),
-            ),
-          ],
-        ],
-      ),
-    );
-  }
-}
-
-class _NumberInputField extends StatelessWidget {
-  final IconData icon;
-  final String label;
-  final int value;
-  final int min;
-  final int max;
-  final ValueChanged<int> onChanged;
-
-  const _NumberInputField({
-    required this.icon,
-    required this.label,
-    required this.value,
-    required this.min,
-    required this.max,
-    required this.onChanged,
+class _BrowserPanel extends StatelessWidget {
+  const _BrowserPanel({
+    required this.settings,
+    required this.bridge,
+    required this.set,
+    required this.onSetUp,
   });
+  final Settings settings;
+  final BridgeServer bridge;
+  final _Set set;
+  final VoidCallback onSetUp;
 
   @override
   Widget build(BuildContext context) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        _FieldLabel(label),
-        const SizedBox(height: AppSpacing.xs),
-        Container(
-          decoration: BoxDecoration(
-            color: AppColors.surfaceDim,
-            borderRadius: BorderRadius.circular(AppRadius.lg),
-            border: Border.all(color: AppColors.outlineVariant),
-          ),
-          padding: const EdgeInsets.symmetric(
-              horizontal: AppSpacing.sm, vertical: AppSpacing.sm),
-          child: Row(
-            children: [
-              Icon(icon, size: 20, color: AppColors.onSurfaceVariant),
-              const Spacer(),
-              DlxButton(
-                icon: Icons.remove_rounded,
-                onPressed: value > min ? () => onChanged(value - 1) : null,
-                variant: DlxButtonVariant.ghost,
-                shape: DlxButtonShape.circle,
-                size: DlxButtonSize.sm,
-                disabled: value <= min,
-              ),
-              SizedBox(
-                width: 36,
-                child: Text(
-                  '$value',
-                  textAlign: TextAlign.center,
-                  style: AppTextStyles.dataDisplay
-                      .copyWith(color: AppColors.onSurface),
-                ),
-              ),
-              DlxButton(
-                icon: Icons.add_rounded,
-                onPressed: value < max ? () => onChanged(value + 1) : null,
-                variant: DlxButtonVariant.ghost,
-                shape: DlxButtonShape.circle,
-                size: DlxButtonSize.sm,
-                disabled: value >= max,
-              ),
-            ],
-          ),
-        ),
-      ],
-    );
-  }
-}
-
-class _SliderField extends StatelessWidget {
-  final String label;
-  final double value;
-  final double min;
-  final double max;
-  final String displayValue;
-  final Color displayColor;
-  final String minLabel;
-  final String maxLabel;
-  final ValueChanged<double> onChanged;
-
-  const _SliderField({
-    required this.label,
-    required this.value,
-    required this.min,
-    required this.max,
-    required this.displayValue,
-    required this.displayColor,
-    required this.minLabel,
-    required this.maxLabel,
-    required this.onChanged,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.all(AppSpacing.sm),
-      decoration: BoxDecoration(
-        color: AppColors.surfaceContainerLow,
-        borderRadius: BorderRadius.circular(AppRadius.lg),
-        border: Border.all(
-            color: AppColors.outlineVariant.withValues(alpha: 0.4)),
-      ),
+    return Panel(
+      title: tr('Browser extension'),
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              _FieldLabel(label),
-              Container(
-                padding: const EdgeInsets.symmetric(
-                    horizontal: AppSpacing.xs, vertical: 2),
-                decoration: BoxDecoration(
-                  color: displayColor.withValues(alpha: 0.1),
-                  borderRadius: BorderRadius.circular(AppRadius.full),
-                ),
-                child: Text(displayValue,
-                    style: AppTextStyles.dataDisplay
-                        .copyWith(color: displayColor)),
+              Expanded(child: ExtensionStatus(bridge: bridge)),
+              const SizedBox(width: Gap.m),
+              TextButton(onPressed: onSetUp, child: Text(tr('Set up'))),
+            ],
+          ),
+          SettingLine(
+            label: tr('Find downloads on pages'),
+            help: tr(
+              'The extension lists files and media it sees on the current tab',
+            ),
+            control: Switch(
+              value: settings.browserMonitor,
+              onChanged: (v) => set('browserMonitor', v),
+            ),
+          ),
+          SettingLine(
+            label: tr('Take over downloads'),
+            help: tr(
+              'Files of these types that you click in the browser open in dlx. '
+              "What dlx can't fetch stays in the browser.",
+            ),
+            control: Switch(
+              value: settings.browserTakeOver,
+              onChanged: (v) => set('browserTakeOver', v),
+            ),
+          ),
+          SettingLine(
+            label: tr('Smallest size to take over'),
+            help: tr('Smaller files stay in the browser. 0 takes every size'),
+            control: SizedBox(
+              width: 130,
+              child: CommitField(
+                label: tr('Smallest size to take over'),
+                value: editBytes(settings.takeOverMinSize),
+                textAlign: TextAlign.end,
+                parse: parseBytes,
+                expected: tr('A size, for example 2 MB'),
+                onCommit: (v) => set('takeOverMinSize', v),
+              ),
+            ),
+          ),
+          const SizedBox(height: Gap.s),
+          Text(tr('File types'), style: TextSizes.body),
+          const SizedBox(height: Gap.s),
+          CommitField(
+            label: tr('File types'),
+            value: settings.fileTypes.join(' '),
+            maxLines: 4,
+            expected: tr('Enter endings such as zip or mp4'),
+            parse: (s) {
+              final types = s
+                  .toLowerCase()
+                  .split(RegExp(r'[\s,.;*]+'))
+                  .where((t) => t.isNotEmpty)
+                  .toSet()
+                  .toList();
+              return types.isEmpty ||
+                      types.any((t) => !RegExp(r'^[a-z0-9]+$').hasMatch(t))
+                  ? null
+                  : types;
+            },
+            onCommit: (v) => set('fileTypes', v),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _AgentPanel extends StatelessWidget {
+  const _AgentPanel({
+    required this.settings,
+    required this.mcp,
+    required this.set,
+  });
+  final Settings settings;
+  final McpService mcp;
+  final _Set set;
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: mcp,
+    builder: (context, _) {
+      final colors = context.colors;
+      final header = 'Authorization: Bearer ${settings.mcpToken}';
+      final command =
+          "claude mcp add --transport http dlx ${mcp.url} --header '$header'";
+      final config = const JsonEncoder.withIndent('  ').convert({
+        'mcpServers': {
+          'dlx': {
+            'type': 'http',
+            'url': mcp.url,
+            'headers': {'Authorization': 'Bearer ${settings.mcpToken}'},
+          },
+        },
+      });
+      void copy(String text, String what) {
+        Clipboard.setData(ClipboardData(text: text));
+        notify(
+          context,
+          tr('{what} copied. It contains your access token', {'what': what}),
+        );
+      }
+
+      return Panel(
+        title: tr('Agents (MCP)'),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            SettingLine(
+              label: tr('Let agents manage downloads'),
+              help: tr(
+                'Programs on this computer that have your access token '
+                'can add, change and remove downloads. They never see '
+                'the values of your HTTP headers.',
+              ),
+              control: Switch(
+                value: settings.mcpEnabled,
+                onChanged: (v) => set('mcpEnabled', v),
+              ),
+            ),
+            if (mcp.error != null)
+              Text(
+                mcp.error!,
+                style: TextSizes.small.copyWith(color: colors.bad),
+              ),
+            if (mcp.running) ...[
+              const SizedBox(height: Gap.s),
+              Text(
+                tr('Running at {url}', {'url': mcp.url}),
+                style: TextSizes.small.copyWith(color: colors.good),
+              ),
+              const SizedBox(height: Gap.m),
+              Wrap(
+                spacing: Gap.s,
+                runSpacing: Gap.s,
+                children: [
+                  OutlinedButton(
+                    onPressed: () => copy(command, tr('Command')),
+                    child: Text(tr('Copy Claude Code command')),
+                  ),
+                  OutlinedButton(
+                    onPressed: () => copy(config, tr('Configuration')),
+                    child: Text(tr('Copy JSON configuration')),
+                  ),
+                  TextButton(
+                    onPressed: () => set('mcpToken', newToken()),
+                    child: Text(tr('Replace token')),
+                  ),
+                ],
               ),
             ],
-          ),
-          Slider(
-            value: value.clamp(min, max),
-            min: min,
-            max: max,
-            onChanged: onChanged,
-            activeColor: displayColor,
-            inactiveColor: AppColors.surfaceContainerHigh,
-          ),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Text(minLabel,
-                  style: AppTextStyles.labelSm
-                      .copyWith(color: AppColors.outline, fontSize: 10)),
-              Text(maxLabel,
-                  style: AppTextStyles.labelSm
-                      .copyWith(color: AppColors.outline, fontSize: 10)),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
+          ],
+        ),
+      );
+    },
+  );
 }
 
-class _DropdownField<T> extends StatelessWidget {
-  final String label;
-  final T value;
-  final List<(T, String)> items;
-  final ValueChanged<T> onChanged;
-
-  const _DropdownField({
-    required this.label,
-    required this.value,
-    required this.items,
-    required this.onChanged,
-  });
+class _TypeFolders extends StatelessWidget {
+  const _TypeFolders({required this.settings, required this.set});
+  final Settings settings;
+  final _Set set;
 
   @override
-  Widget build(BuildContext context) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+  Widget build(BuildContext context) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      SettingLine(
+        label: tr('A folder for each kind of file'),
+        help: tr('Downloads with a folder of their own are not affected'),
+        control: Switch(
+          value: settings.sortByType,
+          onChanged: (v) => set('sortByType', v),
+        ),
+      ),
+      if (settings.sortByType)
+        for (final kind in FileKind.values)
+          if (kind != FileKind.other)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: Gap.xs),
+              child: Row(
+                children: [
+                  Icon(kind.icon, size: 18, color: context.colors.muted),
+                  const SizedBox(width: Gap.s),
+                  SizedBox(
+                    width: 110,
+                    child: Text(tr(kind.folder), style: TextSizes.body),
+                  ),
+                  Expanded(
+                    child: CommitField(
+                      label: tr(kind.folder),
+                      value: settings.typeFolders[kind.name] ?? kind.folder,
+                      hint: tr('The main folder'),
+                      parse: (s) => s.trim(),
+                      onCommit: (v) => set('typeFolders', {
+                        ...settings.typeFolders,
+                        kind.name: '$v',
+                      }),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+    ],
+  );
+}
+
+/// What depends on the time of the day.
+class _TimesPanel extends StatelessWidget {
+  const _TimesPanel({required this.settings, required this.set});
+  final Settings settings;
+  final _Set set;
+
+  Widget _hours(int from, int to, String fromKey, String toKey) => SettingLine(
+    label: tr('Between'),
+    control: Row(
       children: [
-        _FieldLabel(label),
-        const SizedBox(height: AppSpacing.xs),
-        Container(
-          decoration: BoxDecoration(
-            color: AppColors.surface,
-            borderRadius: BorderRadius.circular(AppRadius.lg),
-            border: Border.all(color: AppColors.outlineVariant),
+        ClockField(
+          label: tr('From'),
+          value: from,
+          onChanged: (v) => set(fromKey, v),
+        ),
+        const Padding(
+          padding: EdgeInsets.symmetric(horizontal: Gap.s),
+          child: Text('–'),
+        ),
+        ClockField(label: tr('To'), value: to, onChanged: (v) => set(toKey, v)),
+      ],
+    ),
+  );
+
+  @override
+  Widget build(BuildContext context) => Panel(
+    title: tr('Schedule'),
+    child: Column(
+      children: [
+        SettingLine(
+          label: tr('Download only at certain times'),
+          help: tr(
+            'Outside of them downloads wait. dlx has to be running when the '
+            'time comes.',
           ),
-          padding: const EdgeInsets.symmetric(horizontal: AppSpacing.sm),
-          child: DropdownButton<T>(
-            value: value,
-            isExpanded: true,
-            dropdownColor: AppColors.surfaceContainerLow,
-            underline: const SizedBox(),
-            style: AppTextStyles.dataDisplay.copyWith(color: AppColors.onSurface),
-            icon: const Icon(Icons.expand_more_rounded,
-                color: AppColors.outline, size: 20),
-            items: items
-                .map((item) => DropdownMenuItem<T>(
-                      value: item.$1,
-                      child: Text(item.$2),
-                    ))
-                .toList(),
-            onChanged: (v) {
-              if (v != null) onChanged(v);
-            },
+          control: Switch(
+            value: settings.scheduleOn,
+            onChanged: (v) => set('scheduleOn', v),
           ),
         ),
+        if (settings.scheduleOn)
+          _hours(
+            settings.scheduleFrom,
+            settings.scheduleTo,
+            'scheduleFrom',
+            'scheduleTo',
+          ),
+        SettingLine(
+          label: tr('Slow down at certain times'),
+          help: tr('Keeps the connection free for other things'),
+          control: Switch(
+            value: settings.slowOn,
+            onChanged: (v) => set('slowOn', v),
+          ),
+        ),
+        if (settings.slowOn) ...[
+          _hours(settings.slowFrom, settings.slowTo, 'slowFrom', 'slowTo'),
+          SettingLine(
+            label: tr('Speed limit'),
+            control: SizedBox(
+              width: 130,
+              child: CommitField(
+                label: tr('Speed limit'),
+                value: editBytes(settings.slowLimit),
+                textAlign: TextAlign.end,
+                parse: (s) => switch (parseBytes(s)) {
+                  final int bytes when bytes > 0 => bytes,
+                  _ => null,
+                },
+                expected: tr('A size, for example 2 MB'),
+                onCommit: (v) => set('slowLimit', v),
+              ),
+            ),
+          ),
+        ],
       ],
-    );
-  }
-}
-
-class _ToggleField extends StatelessWidget {
-  final String label;
-  final String subtitle;
-  final bool value;
-  final ValueChanged<bool> onChanged;
-
-  const _ToggleField({
-    required this.label,
-    required this.subtitle,
-    required this.value,
-    required this.onChanged,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.all(AppSpacing.sm),
-      decoration: BoxDecoration(
-        color: AppColors.surfaceContainerLow,
-        borderRadius: BorderRadius.circular(AppRadius.lg),
-        border: Border.all(
-            color: AppColors.outlineVariant.withValues(alpha: 0.4)),
-      ),
-      child: Row(
-        children: [
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(label,
-                    style: AppTextStyles.labelSm
-                        .copyWith(color: AppColors.onSurface)),
-                Text(subtitle,
-                    style: const TextStyle(
-                        fontSize: 11, color: AppColors.onSurfaceVariant)),
-              ],
-            ),
-          ),
-          Switch(
-            value: value,
-            onChanged: onChanged,
-            activeThumbColor: AppColors.primary,
-            inactiveTrackColor: AppColors.surfaceVariant,
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _ToggleRow extends StatelessWidget {
-  final String label;
-  final String subtitle;
-  final bool value;
-  final ValueChanged<bool> onChanged;
-
-  const _ToggleRow({
-    required this.label,
-    required this.subtitle,
-    required this.value,
-    required this.onChanged,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: AppSpacing.sm),
-      child: Row(
-        children: [
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(label,
-                    style: AppTextStyles.bodyMd
-                        .copyWith(color: AppColors.onSurface)),
-                Text(subtitle,
-                    style: AppTextStyles.labelSm
-                        .copyWith(color: AppColors.onSurfaceVariant)),
-              ],
-            ),
-          ),
-          Switch(
-            value: value,
-            onChanged: onChanged,
-            activeThumbColor: AppColors.primary,
-            inactiveTrackColor: AppColors.surfaceVariant,
-          ),
-        ],
-      ),
-    );
-  }
+    ),
+  );
 }
