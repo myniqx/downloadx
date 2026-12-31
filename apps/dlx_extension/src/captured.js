@@ -1,6 +1,8 @@
 // Downloads seen in the network traffic of each tab.
 
-import { extensionOf, isDownloadable, nameFromHeaders, sizeFromHeaders } from './media.js';
+import {
+  extensionOf, isDownloadable, nameFromHeaders, sizeFromHeaders, typeFromHeaders,
+} from './media.js';
 
 // Sites that need a login need these from the browser as well.
 const FORWARDED_HEADERS = new Set(['cookie', 'referer', 'authorization', 'user-agent', 'origin']);
@@ -64,6 +66,7 @@ export function watchRequests({ enabled, onCaptured }) {
           url,
           serverName: nameFromHeaders(responseHeaders),
           size: sizeFromHeaders(responseHeaders),
+          mime: typeFromHeaders(responseHeaders),
           pageTitle: tab?.title ?? null,
           isHls: extensionOf(url) === 'm3u8',
           headers: Object.fromEntries(

@@ -1,5 +1,7 @@
 // The connection to the dlx app on this computer.
 
+import { t } from './i18n.js';
+
 const APP_URL = 'ws://127.0.0.1:46582';
 const RETRY_MS = 3000;
 // Chrome stops a service worker that is quiet for 30 seconds.
@@ -39,7 +41,7 @@ function connect() {
   };
   current.onclose = () => {
     clearInterval(keepAlive);
-    for (const entry of waiting) entry.done('dlx was closed');
+    for (const entry of waiting) entry.done(t('appClosed'));
     onEvent({ type: 'disconnected' });
     retry = setTimeout(connect, RETRY_MS);
   };
@@ -76,10 +78,10 @@ export const takeOverDownload = (message) =>
   ask({ ...message, action: 'take-over' }, TAKE_OVER_REPLY_MS);
 
 async function ask(message, timeout) {
-  if (!(await connected())) return 'dlx is not running';
+  if (!(await connected())) return t('appNotRunning');
   return new Promise((resolve) => {
     const entry = { url: message.url, done: finish };
-    const timer = setTimeout(() => finish('dlx did not answer'), timeout);
+    const timer = setTimeout(() => finish(t('noAnswer')), timeout);
     function finish(error) {
       clearTimeout(timer);
       waiting.delete(entry);

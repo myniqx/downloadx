@@ -72,6 +72,9 @@ export function nameFromUrl(url) {
   }
 }
 
+export const typeFromHeaders = (responseHeaders) =>
+  headerOf(responseHeaders, 'content-type').toLowerCase() || null;
+
 /** The name the server gives a file in Content-Disposition, if it does. */
 export function nameFromHeaders(responseHeaders) {
   const value = headerOf(responseHeaders, 'content-disposition');

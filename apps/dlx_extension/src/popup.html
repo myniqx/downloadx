@@ -9,24 +9,49 @@
   <header>
     <img src="../icons/icon48.png" alt="" width="20" height="20">
     <h1>dlx</h1>
-    <button id="show" class="quiet" hidden>Open app</button>
+    <button id="show" class="quiet" data-t="openApp" hidden></button>
   </header>
+  <section id="take-over" hidden>
+    <label id="site-line">
+      <input id="site" type="checkbox" role="switch">
+      <span id="site-text"></span>
+    </label>
+    <p id="take-over-note" role="status"></p>
+    <button id="pause" class="quiet" data-t="pauseTakeOver" aria-expanded="false" aria-controls="pause-choices"></button>
+    <button id="end-pause" class="quiet" data-t="endPause"></button>
+    <div id="pause-choices" hidden>
+      <button id="pause-hour" data-t="pauseHour"></button>
+      <button id="pause-open" data-t="pauseOpen"></button>
+    </div>
+  </section>
+  <section id="tools" hidden>
+    <input id="search" type="search" data-t-placeholder="search" data-t-label="search">
+    <select id="type" data-t-label="type"></select>
+  </section>
   <main>
-    <p id="message" role="status">Looking for downloads…</p>
+    <p id="message" role="status"></p>
+    <div id="start" hidden>
+      <button id="start-app" class="primary" data-t="startApp"></button>
+      <p data-t="startHint"></p>
+    </div>
     <ul id="items" hidden></ul>
-    <h2 id="others-title" hidden>Also in dlx</h2>
+    <h2 id="others-title" data-t="alsoInDlx" hidden></h2>
     <ul id="others" hidden></ul>
   </main>
   <footer hidden>
-    <button id="clear" class="quiet">Clear</button>
-    <button id="add-all" class="primary">Download all</button>
+    <label id="select-line"><input id="select-all" type="checkbox"> <span data-t="selectAll"></span></label>
+    <button id="clear" class="quiet" data-t="clear"></button>
+    <button id="add-all" class="primary"></button>
   </footer>
   <template id="item">
     <li>
+      <input class="pick" type="checkbox">
       <div class="name"></div>
       <div class="actions">
-        <button class="window" title="Open in a download window">Options…</button>
-        <button class="add primary">Download</button>
+        <button class="window" data-t="options" data-t-title="optionsHint"></button>
+        <button class="reveal" data-t="showInFolder"></button>
+        <button class="open" data-t="open"></button>
+        <button class="add primary"></button>
       </div>
       <div class="detail"></div>
       <progress max="100" hidden></progress>

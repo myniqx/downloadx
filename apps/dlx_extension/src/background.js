@@ -5,30 +5,50 @@ import {
 import {
   chooseFilename, cleanTitle, fileExtensions, hasDownloadExtension, isWebUrl, setFileExtensions,
 } from './media.js';
+import { setLanguage, t } from './i18n.js';
+import { loadRules, mayTakeOver, siteOf } from './rules.js';
 import { watchDownloads } from './takeover.js';
 
 // ---- Settings from the app --------------------------------------------------
 
 let monitor = true;
 let takeOver = true;
+let minSize = 0;
+let language = null;
 let downloads = [];
 
-function applyOptions({ fileExtensions: types, browseMonitor, takeOver: take }) {
+function applyOptions(options) {
+  const { fileExtensions: types, browseMonitor, takeOver: take, takeOverMinSize } = options;
   if (Array.isArray(types)) setFileExtensions(types);
   if (typeof browseMonitor === 'boolean') monitor = browseMonitor;
   if (typeof take === 'boolean') takeOver = take;
+  if (typeof takeOverMinSize === 'number') minSize = takeOverMinSize;
+  language = options.language ?? null;
+  setLanguage(language);
+  // Fails before the extension is installed completely.
+  chrome.contextMenus.update('download', { title: t('contextMenu') }, () => chrome.runtime.lastError);
 }
 
-const ready = chrome.storage.session.get('options').then(({ options }) => {
-  if (options) applyOptions(options);
+/** What the popup needs to know of them. */
+const popupOptions = () => ({ takeOver, language });
+
+// Kept on disk, so they also hold while the app isn't running.
+const ready = chrome.storage.local.get('options').then(({ options }) => {
+  applyOptions(options ?? {});
 });
 
 startConnection((message) => {
   switch (message.type) {
     case 'handshake':
     case 'options':
-      applyOptions(message.options);
-      void chrome.storage.session.set({ options: message.options });
+      void ready.then(() => {
+        applyOptions(message.options);
+        void chrome.storage.local.set({ options: message.options });
+        tellPopup({ event: 'options', options: popupOptions() });
+      });
+      break;
+    case 'error':
+      if (message.id) tellPopup({ event: 'error', id: message.id, error: message.message });
       break;
     case 'progress':
       downloads = message.downloads;
@@ -63,7 +83,7 @@ async function flagProblem(tabId, text) {
   await Promise.all([
     chrome.action.setBadgeText({ text: '!', tabId }),
     chrome.action.setBadgeBackgroundColor({ color: '#c62f33', tabId }),
-    chrome.action.setTitle({ title: `dlx: ${text}`, tabId }),
+    chrome.action.setTitle({ title: t('problem', { text }), tabId }),
   ]).catch(() => {});
 }
 
@@ -88,7 +108,7 @@ async function browserHeaders(url, page) {
 }
 
 async function add(item, { page, openDialog }) {
-  if (!isWebUrl(item.url)) return 'This can only be played by the page itself';
+  if (!isWebUrl(item.url)) return t('pageOnly');
   return addDownload({
     url: item.url,
     openDialog,
@@ -101,9 +121,20 @@ async function add(item, { page, openDialog }) {
   });
 }
 
+/** The site a download belongs to: some pages hide that they are the referrer. */
+async function originOf({ referrer, url }) {
+  return siteOf(referrer) ?? siteOf((await activeTab().catch(() => null))?.url) ?? siteOf(url);
+}
+
 watchDownloads(async (download, urls) => {
   await ready;
   if (!takeOver) return false;
+  const allowed = mayTakeOver(await loadRules(), {
+    site: await originOf(download),
+    size: download.totalBytes,
+    minSize,
+  });
+  if (!allowed) return false;
   const page = download.referrer;
   for (const url of urls()) {
     const error = await takeOverDownload({
@@ -122,10 +153,11 @@ watchDownloads(async (download, urls) => {
 
 // ---- Context menu -----------------------------------------------------------
 
-chrome.runtime.onInstalled.addListener(() => {
+chrome.runtime.onInstalled.addListener(async () => {
+  await ready;
   chrome.contextMenus.create({
     id: 'download',
-    title: 'Download with dlx',
+    title: t('contextMenu'),
     contexts: ['link', 'video', 'audio', 'image'],
   });
 });
@@ -171,11 +203,17 @@ async function itemsIn(tab) {
 }
 
 const requests = {
-  state: async () => ({
-    connected: isConnected(),
-    downloads,
-    items: await itemsIn(await activeTab()),
-  }),
+  state: async () => {
+    const tab = await activeTab();
+    const items = await itemsIn(tab);
+    return {
+      connected: isConnected(),
+      options: popupOptions(),
+      site: siteOf(tab?.url),
+      downloads,
+      items,
+    };
+  },
   add: async ({ item, openDialog }) => ({
     error: await add(item, { page: (await activeTab())?.url, openDialog }),
   }),
@@ -187,6 +225,13 @@ const requests = {
   },
   pause: async ({ id }) => ({ sent: await send({ action: 'pause', id }) }),
   resume: async ({ id }) => ({ sent: await send({ action: 'resume', id }) }),
+  open: async ({ id }) => ({ sent: await send({ action: 'open', id }) }),
+  reveal: async ({ id }) => ({ sent: await send({ action: 'show-in-folder', id }) }),
+  // Browsers hand such an address to its program and stay on the page.
+  start: async () => {
+    await chrome.tabs.update((await activeTab()).id, { url: 'dlx://open' });
+    return {};
+  },
   show: async () => ({ sent: await send({ action: 'show' }) }),
 };
 
