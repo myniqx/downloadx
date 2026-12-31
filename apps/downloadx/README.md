@@ -201,6 +201,8 @@ they were first written.
   Overrides are persisted, so they survive a restart.
 - `start(id?)` / `pause(id?)` / `clear(id?)`
 - `list()` / `get(id)`
+- `queued` / `moveInQueue(id, position)` — what waits for a free slot, next one
+  first; `0` runs next
 - `describeAll()` — compact status reports for every download
 - `setMaxParallel(n)` / `setTargetPath(p)`
 - `setSpeedLimit(bytesPerSec | null)` — manager-wide cap **shared by all

@@ -867,7 +867,7 @@ class _HomeScreenState extends State<HomeScreen> {
           key: _rowKeys.putIfAbsent(id, GlobalKey.new),
           item: item,
           api: _service,
-          selected: _selected.contains(id) || id == _opened,
+          selected: _selected.isEmpty ? id == _opened : _selected.contains(id),
           onTap: () => _tap(id),
           onLongPress: byQueue
               ? null

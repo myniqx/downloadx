@@ -72,6 +72,7 @@ const turkish = <String, String>{
   'Copy address': 'Adresi kopyala',
   'Copy addresses': 'Adresleri kopyala',
   'Copy report': 'Raporu kopyala',
+  'Could not start {program}': '{program} başlatılamadı',
   'Cut': 'Kes',
   'Dark': 'Koyu',
   'Date added': 'Eklenme tarihi',

@@ -6,15 +6,26 @@ A Flutter app for Linux and Windows, also buildable for Android, on top of the
 
 ## What it does
 
-- **All downloads in one list**: search, filters, resume all, pause all, clear
-  finished. Opening one shows its progress, connections, options and log.
+- **All downloads in one list**: search, filters, sorting, resume all, pause all,
+  clear finished. Opening one shows its progress, connections, options and log.
+  Several can be selected at once; see [Keyboard](#keyboard).
+- **Adding is quick.** Paste one address or a whole list, or drag links onto the
+  window. The form shows name and size first and warns when the disk is too small.
 - **A window per download.** Links from the browser and "New download" from the
   tray open their own small window. It first asks for the options and then shows
   the progress, with the same view as the main window. Any number can be open at
   once; closing one never stops its download.
 - **Runs in the background.** Closing the main window hides it. Starting dlx again
-  or the tray icon brings it back. "Quit" pauses the downloads and ends the app;
-  they can be resumed later.
+  or the tray icon brings it back. "Quit" ends the app; what was running continues
+  at the next start. dlx can start when you log in, and tells you when a download
+  finishes or fails while you are elsewhere.
+- **The queue is yours.** Sort by "Queue order" and drag what waits, or choose
+  "Start next".
+- **Hours.** Download only between two times, or keep to a lower speed during them.
+- **Expired links.** When a server refuses a link, "Change address…" continues the
+  same download from a new one. A new link to a file that is half finished in your
+  list is recognised, and the form offers to continue it.
+- **A folder for each kind of file**, if you want: videos, music, archives and so on.
 - **HLS streams.** A playlist with several qualities lets you choose; each quality
   is a download of its own.
 - **Every engine option**, globally and per download: folder, speed limit,
@@ -22,9 +33,36 @@ A Flutter app for Linux and Windows, also buildable for Android, on top of the
   headers, diagnostic log. File name, note and metadata can be set per download,
   the number of parallel downloads and the idle timeout globally. Changes apply
   to running downloads.
-- Light and dark appearance.
+- Light and dark appearance, in English or Turkish.
 
 Files are never overwritten: a taken name becomes `name (1).ext`.
+
+## Keyboard
+
+| Key | What it does |
+| --- | --- |
+| Ctrl+N, Ctrl+F | New download, search |
+| ↑ ↓, with Shift | Move in the list, extend the selection |
+| Ctrl+A, Esc | Select all, nothing |
+| Enter | Open the file, or show the download |
+| Space | Pause or resume |
+| Delete, with Shift | Remove from the list, also delete the files |
+
+Click with Ctrl or Shift to select several. A right click opens the menu for all
+selected downloads; on a touch screen, a long press starts selecting.
+
+## `dlx://` links
+
+A release build registers itself for these links at its first start (on Linux with a
+file in `~/.local/share/applications`). The browser extension uses them to start the
+app. Web pages can open them too, so they never start a download or open a file:
+
+| Link | What it does |
+| --- | --- |
+| `dlx://open` | Starts dlx or brings it up |
+| `dlx://add?url=<encoded address>` | Opens the form for a new download |
+
+`dlx_ui --hidden` starts without showing the window.
 
 ## Android
 
@@ -63,6 +101,8 @@ claude mcp add --transport http dlx http://127.0.0.1:46583/mcp \
 | `restart_downloads` | Discard the progress and start over |
 | `remove_downloads` | Take off the list; finished files are kept |
 | `configure_download` | Change the options of one download |
+| `change_address` | Continue from a new URL of the same file |
+| `move_in_queue` | Change what runs next |
 | `get_settings`, `update_settings` | Global engine settings |
 
 The server listens on this computer only and refuses requests without the token.
@@ -109,6 +149,14 @@ keyAlias=dlx
 keyPassword=...
 ```
 
+## Add a language
+
+Texts are written in English where they are used, as `tr('Pause')`. Copy
+`lib/l10n/turkish.dart`, translate the right-hand sides and list the file in
+`lib/l10n/l10n.dart`. `flutter test test/l10n_test.dart` names every text that is
+missing or no longer used. The extension has its own files, see
+[its README](../dlx_extension/README.md).
+
 ## Develop
 
 ```bash
@@ -128,6 +176,9 @@ flutter test
 | `lib/services/bridge_server.dart`, `bridge_client.dart` | Connection to download windows and the extension |
 | `lib/services/window_launcher.dart`, `single_instance.dart` | Start a window process; bring up the app that already runs |
 | `lib/services/mcp_service.dart` | MCP server and tools |
+| `lib/services/finish_watcher.dart`, `desktop_notifier.dart` | Notice finished downloads; show them on the desktop |
+| `lib/services/system_links.dart`, `link_drop.dart` | `dlx://`, start at login; links dropped on the window (on Linux the other end is `my_application.cc`) |
+| `lib/l10n/` | `tr()` and the translations |
 | `lib/services/android.dart` | Notifications, shared links and opening files; the other end is `AppHost.kt` and `TransferService.kt` |
 | `lib/ui/` | Screens and widgets, colors in `theme.dart`; see [design.md](./design.md) |
 

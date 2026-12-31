@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import '../l10n/l10n.dart';
 import 'android.dart';
 import 'downloads_api.dart';
 
@@ -54,6 +55,6 @@ Future<void> _run((String, List<String>) command) async {
   try {
     await Process.start(program, args, mode: ProcessStartMode.detached);
   } on ProcessException {
-    throw RequestError('Could not start $program');
+    throw RequestError(tr('Could not start {program}', {'program': program}));
   }
 }

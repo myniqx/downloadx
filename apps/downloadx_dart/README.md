@@ -129,6 +129,8 @@ autostart).
   survive a restart.
 - `start([id])` / `pause([id])` / `clear([id])`
 - `list()` / `getDownload(id)` / `describeAll()`
+- `queued` / `moveInQueue(id, position)` — what waits for a free slot, next one
+  first; `0` runs next
 - `setMaxParallel(n)` / `setTargetPath(p)`
 - `setSpeedLimit(int?)` — manager-wide cap shared by all downloads; `null` or
   `0` = unlimited
